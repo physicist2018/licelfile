@@ -10,6 +10,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// filterProfiles возвращает подмножество профилей, удовлетворяющих условию.
+// Локальный helper тестов: на LicelProfilesList нет метода фильтрации,
+// поэтому делаем простой линейный проход.
+func filterProfiles(list LicelProfilesList, cond func(*LicelProfile) bool) []*LicelProfile {
+	var out []*LicelProfile
+	for i := range list {
+		if cond(&list[i]) {
+			out = append(out, &list[i])
+		}
+	}
+	return out
+}
+
 // --- str2Bool / str2Int / str2Float ---
 
 func TestStr2Bool(t *testing.T) {
@@ -243,8 +256,10 @@ func TestLoadLicelFile_Testdata(t *testing.T) {
 	assert.Equal(t, 50.0, lf.Zenith)
 	assert.Equal(t, 2001, lf.Laser1NShots)
 	assert.Equal(t, 20, lf.Laser1Freq)
-	assert.Equal(t, 12, lf.NDatasets)
-	assert.Len(t, lf.Profiles, 12)
+	// 6 BC + 6 BT в файле; фича addErrorEstimateProfiles дописывает S2C/S2A для каждого
+	// исходного канала, поэтому в памяти 12 + 12 = 24 профиля.
+	assert.Equal(t, 24, lf.NDatasets)
+	assert.Len(t, lf.Profiles, 24)
 	assert.Equal(t, 16380, lf.Profiles[0].NDataPoints)
 }
 
@@ -429,4 +444,410 @@ func TestLoadLicelFileFromReader_Empty(t *testing.T) {
 	_, err := LoadLicelFileFromReader(os.Stdin)
 	// Will fail because os.Stdin has no data
 	assert.Error(t, err)
+}
+
+// --- error-estimate profiles (S2C, S2A) ---
+
+func TestLoadLicelFile_AddsS2CForPhotonChannel(t *testing.T) {
+	lf := loadFileForErrorEstimateTest(t, LicelProfilesList{
+		{
+			DeviceID:     "BC",
+			Photon:       true,
+			Active:       true,
+			LaserType:    1,
+			NDataPoints:  4,
+			Wavelength:   355,
+			Polarization: "o",
+			BinWidth:     7.5,
+			NShots:       2000,
+			DiscrLevel:   3.1746,
+			NCrate:       0,
+			Data:         []float64{100, 200, 300, 400},
+		},
+		{
+			DeviceID:     "BC",
+			Photon:       true,
+			Active:       true,
+			LaserType:    1,
+			NDataPoints:  4,
+			Wavelength:   532,
+			Polarization: "p",
+			BinWidth:     7.5,
+			NShots:       2000,
+			DiscrLevel:   3.1746,
+			NCrate:       1,
+			Data:         []float64{10, 20, 30, 40},
+		},
+	})
+
+	// Каждому BC должен соответствовать парный S2C.
+	var s2c []*LicelProfile
+	for i := range lf.Profiles {
+		if lf.Profiles[i].IsS2C() {
+			s2c = append(s2c, &lf.Profiles[i])
+		}
+	}
+	require.Len(t, s2c, 2, "each BC must get a matching S2C")
+
+	for _, p := range s2c {
+		assert.Equal(t, "S2C", p.DeviceID)
+		assert.True(t, p.Photon)
+		assert.Equal(t, p.NDataPoints, len(p.Data))
+		// Проверяем соответствие BC: у каждого BC с тем же ключом должен быть S2C.
+		match, ok := lf.SelectProfile(true, p.Wavelength, p.Polarization)
+		require.True(t, ok, "matching BC must be present for synthesized S2C")
+		assert.Equal(t, match.Wavelength, p.Wavelength)
+		assert.Equal(t, match.NCrate, p.NCrate)
+	}
+}
+
+func TestLoadLicelFile_AddsS2AForAnalogChannel(t *testing.T) {
+	// Длинный BT-канал с известной дисперсией: 1000 точек, среднее 50,
+	// отклонения ±5, значит σ²_sample ≈ 25.
+	btData := make([]float64, 1000)
+	for i := range btData {
+		if i%2 == 0 {
+			btData[i] = 55
+		} else {
+			btData[i] = 45
+		}
+	}
+
+	lf := loadFileForErrorEstimateTest(t, LicelProfilesList{
+		{
+			DeviceID:     "BT",
+			Photon:       false,
+			Active:       true,
+			LaserType:    1,
+			NDataPoints:  len(btData),
+			Wavelength:   355,
+			Polarization: "o",
+			BinWidth:     7.5,
+			NShots:       2001,
+			DiscrLevel:   0.5,
+			AdcBits:      12,
+			NCrate:       0,
+			Data:         btData,
+		},
+	})
+
+	s2a := filterProfiles(lf.Profiles, func(p *LicelProfile) bool { return p.IsS2A() })
+	require.Len(t, s2a, 1)
+	assert.Equal(t, "S2A", s2a[0].DeviceID)
+	assert.False(t, s2a[0].Photon)
+
+	// S2A.Data[i] — константа σ²_sample * (1 + 1/M_eff) для всех бинов.
+	// M_eff = min(400, 1000) = 400, σ²_sample = 25 (выборочная дисперсия чередующихся 45/55).
+	// Допуск широкий: BT-канал проходит Save→Load через int32, и масштаб ~6e-5
+	// даёт относительную ошибку ~1e-7 на бин, что после усреднения и возведения
+	// в дисперсию накапливается в ~1e-4 по σ².
+	expected := 25.0 * (1 + 1.0/400.0)
+	for i, v := range s2a[0].Data {
+		assert.InDelta(t, expected, v, 1e-3, "bin %d", i)
+	}
+}
+
+func TestLoadLicelFile_LeavesExistingVariancesAlone(t *testing.T) {
+	// Содержит BC + готовый S2C + BT + готовый S2A — добавлено быть не должно.
+	src := LicelProfilesList{
+		{
+			DeviceID:     "BC",
+			Photon:       true,
+			Active:       true,
+			LaserType:    1,
+			NDataPoints:  3,
+			Wavelength:   355,
+			Polarization: "o",
+			BinWidth:     7.5,
+			NShots:       2000,
+			DiscrLevel:   3.1746,
+			NCrate:       0,
+			Data:         []float64{100, 200, 300},
+		},
+		{
+			DeviceID:     "S2C",
+			Photon:       true,
+			Active:       true,
+			LaserType:    1,
+			NDataPoints:  3,
+			Wavelength:   355,
+			Polarization: "o",
+			BinWidth:     7.5,
+			NShots:       2000,
+			DiscrLevel:   3.1746,
+			NCrate:       0,
+			Data:         []float64{-999, -999, -999}, // sentinel — если заменится, тест увидит
+		},
+		{
+			DeviceID:     "BT",
+			Photon:       false,
+			Active:       true,
+			LaserType:    1,
+			NDataPoints:  500,
+			Wavelength:   532,
+			Polarization: "p",
+			BinWidth:     7.5,
+			NShots:       2001,
+			DiscrLevel:   0.5,
+			AdcBits:      12,
+			NCrate:       1,
+			Data:         make([]float64, 500),
+		},
+		{
+			DeviceID:     "S2A",
+			Photon:       false,
+			Active:       true,
+			LaserType:    1,
+			NDataPoints:  500,
+			Wavelength:   532,
+			Polarization: "p",
+			BinWidth:     7.5,
+			NShots:       2001,
+			DiscrLevel:   0.5,
+			AdcBits:      12,
+			NCrate:       1,
+			Data:         make([]float64, 500), // sentinel: всё 0
+		},
+	}
+
+	lf := loadFileForErrorEstimateTest(t, src)
+
+	s2c := filterProfiles(lf.Profiles, func(p *LicelProfile) bool { return p.IsS2C() })
+	require.Len(t, s2c, 1, "existing S2C must not be duplicated")
+	assert.Equal(t, []float64{-999, -999, -999}, s2c[0].Data, "existing S2C.Data must not be overwritten")
+
+	s2a := filterProfiles(lf.Profiles, func(p *LicelProfile) bool { return p.IsS2A() })
+	require.Len(t, s2a, 1, "existing S2A must not be duplicated")
+	for _, v := range s2a[0].Data {
+		assert.Equal(t, 0.0, v, "existing S2A.Data must not be overwritten")
+	}
+}
+
+func TestLoadLicelFile_NoPhotonOrAnalog_NoVarianceChannels(t *testing.T) {
+	// Только BG-канал — S2C/S2A не должны появляться.
+	lf := loadFileForErrorEstimateTest(t, LicelProfilesList{
+		{
+			DeviceID:     "BG",
+			Photon:       false,
+			Active:       true,
+			LaserType:    1,
+			NDataPoints:  3,
+			Wavelength:   355,
+			Polarization: "o",
+			BinWidth:     7.5,
+			NShots:       2001,
+			DiscrLevel:   0.5,
+			NCrate:       0,
+			Data:         []float64{1000, 2000, 3000},
+		},
+	})
+
+	for _, p := range lf.Profiles {
+		assert.False(t, p.IsS2C(), "no S2C expected for BG-only file")
+		assert.False(t, p.IsS2A(), "no S2A expected for BG-only file")
+	}
+}
+
+func TestLoadLicelFile_S2CValuesMatchCounts(t *testing.T) {
+	// BC.Data[i] = N_i * scale(BC). После загрузки (но до addErrorEstimateProfiles)
+	// значения те же. S2C.Data[i] должно быть N_i * scale = BC.Data[i] (для N_i ≥ 0).
+	srcData := []float64{100, 200, 300, 400}
+
+	lf := loadFileForErrorEstimateTest(t, LicelProfilesList{
+		{
+			DeviceID:     "BC",
+			Photon:       true,
+			Active:       true,
+			LaserType:    1,
+			NDataPoints:  len(srcData),
+			Wavelength:   355,
+			Polarization: "o",
+			BinWidth:     7.5,
+			NShots:       2000,
+			DiscrLevel:   3.1746,
+			NCrate:       0,
+			Data:         srcData,
+		},
+	})
+
+	s2c := filterProfiles(lf.Profiles, func(p *LicelProfile) bool { return p.IsS2C() })
+	require.Len(t, s2c, 1)
+	for i, v := range s2c[0].Data {
+		assert.InDelta(t, srcData[i], v, 1e-9, "bin %d: σ² = N_i * scale, BC.Data[i] already in scaled units", i)
+	}
+}
+
+func TestLoadLicelFile_S2AValuesMatchVariance(t *testing.T) {
+	// BT-канал длиной 600: первые 200 точек — мусор (для проверки, что окно берётся
+	// с конца), последние 400 — строгое чередование 10/20, σ²_sample = 25.
+	btData := make([]float64, 600)
+	for i := 0; i < 200; i++ {
+		btData[i] = -1e9 // intentionally out-of-band to ensure window ignores it
+	}
+	for i := 200; i < 600; i++ {
+		if (i-200)%2 == 0 {
+			btData[i] = 10
+		} else {
+			btData[i] = 20
+		}
+	}
+
+	lf := loadFileForErrorEstimateTest(t, LicelProfilesList{
+		{
+			DeviceID:     "BT",
+			Photon:       false,
+			Active:       true,
+			LaserType:    1,
+			NDataPoints:  len(btData),
+			Wavelength:   355,
+			Polarization: "o",
+			BinWidth:     7.5,
+			NShots:       2001,
+			DiscrLevel:   0.5,
+			AdcBits:      12,
+			NCrate:       0,
+			Data:         btData,
+		},
+	})
+
+	s2a := filterProfiles(lf.Profiles, func(p *LicelProfile) bool { return p.IsS2A() })
+	require.Len(t, s2a, 1)
+
+	// M_eff = min(400, 600) = 400; σ²_sample по последним 400 точкам (ровно 10/20) = 25.
+	// Допуск широкий: см. TestLoadLicelFile_AddsS2AForAnalogChannel — BT-канал
+	// проходит через int32 и теряет точность при типичном масштабе.
+	expected := 25.0 * (1 + 1.0/400.0)
+	for i, v := range s2a[0].Data {
+		assert.InDelta(t, expected, v, 1e-3, "bin %d", i)
+	}
+}
+
+func TestLicelFile_Save_RoundtripWithErrorEstimates(t *testing.T) {
+	// Save → Load: S2C / S2A должны остаться, не дублироваться.
+	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	src := LicelFile{
+		MeasurementSite:       "Test",
+		MeasurementStartTime:  now,
+		MeasurementStopTime:   now.Add(time.Minute),
+		AltitudeAboveSeaLevel: 10,
+		Longitude:             0,
+		Latitude:              0,
+		Zenith:                0,
+		Laser1NShots:          100,
+		Laser1Freq:            10,
+		NDatasets:             4, // BC + S2C + BT + S2A
+		Profiles: LicelProfilesList{
+			{
+				DeviceID:     "BC",
+				Photon:       true,
+				Active:       true,
+				LaserType:    1,
+				NDataPoints:  3,
+				Wavelength:   355,
+				Polarization: "o",
+				BinWidth:     7.5,
+				NShots:       2000,
+				DiscrLevel:   3.1746,
+				NCrate:       0,
+				Data:         []float64{100, 200, 300},
+			},
+			{
+				DeviceID:     "S2C",
+				Photon:       true,
+				Active:       true,
+				LaserType:    1,
+				NDataPoints:  3,
+				Wavelength:   355,
+				Polarization: "o",
+				BinWidth:     7.5,
+				NShots:       2000,
+				DiscrLevel:   3.1746,
+				NCrate:       0,
+				Data:         []float64{100, 200, 300},
+			},
+			{
+				DeviceID:     "BT",
+				Photon:       false,
+				Active:       true,
+				LaserType:    1,
+				NDataPoints:  500,
+				Wavelength:   532,
+				Polarization: "p",
+				BinWidth:     7.5,
+				NShots:       2001,
+				DiscrLevel:   0.5,
+				AdcBits:      12,
+				NCrate:       1,
+				Data:         make([]float64, 500),
+			},
+			{
+				DeviceID:     "S2A",
+				Photon:       false,
+				Active:       true,
+				LaserType:    1,
+				NDataPoints:  500,
+				Wavelength:   532,
+				Polarization: "p",
+				BinWidth:     7.5,
+				NShots:       2001,
+				DiscrLevel:   0.5,
+				AdcBits:      12,
+				NCrate:       1,
+				Data:         make([]float64, 500),
+			},
+		},
+	}
+
+	tmpDir := t.TempDir()
+	fname := filepath.Join(tmpDir, "with_variance.dat")
+	require.NoError(t, src.Save(fname))
+
+	loaded, err := LoadLicelFile(fname)
+	require.NoError(t, err)
+
+	// И BC, и BT уже имели пары S2C/S2A — после повторной загрузки не должны дублироваться,
+	// а сами S2C/S2A — должны сохраниться (round-trip).
+	assert.Equal(t, len(src.Profiles), len(loaded.Profiles),
+		"S2C/S2A must not be duplicated on round-trip; profiles count: %d vs %d",
+		len(src.Profiles), len(loaded.Profiles))
+
+	sawS2C, sawS2A := false, false
+	for _, p := range loaded.Profiles {
+		if p.DeviceID == "S2C" {
+			sawS2C = true
+		}
+		if p.DeviceID == "S2A" {
+			sawS2A = true
+		}
+	}
+	assert.True(t, sawS2C, "existing S2C must survive round-trip")
+	assert.True(t, sawS2A, "existing S2A must survive round-trip")
+}
+
+// loadFileForErrorEstimateTest — собрать LicelFile из готового списка профилей,
+// сериализовать в licel-файл и загрузить через LoadLicelFile, чтобы прогнать
+// addErrorEstimateProfiles в реалистичных условиях.
+func loadFileForErrorEstimateTest(t *testing.T, profiles LicelProfilesList) LicelFile {
+	t.Helper()
+	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	lf := LicelFile{
+		MeasurementSite:       "Test",
+		MeasurementStartTime:  now,
+		MeasurementStopTime:   now.Add(time.Minute),
+		AltitudeAboveSeaLevel: 10,
+		Longitude:             0,
+		Latitude:              0,
+		Zenith:                0,
+		Laser1NShots:          100,
+		Laser1Freq:            10,
+		NDatasets:             len(profiles),
+		Profiles:              profiles,
+	}
+	tmpDir := t.TempDir()
+	fname := filepath.Join(tmpDir, "src.dat")
+	require.NoError(t, lf.Save(fname))
+
+	loaded, err := LoadLicelFile(fname)
+	require.NoError(t, err)
+	return loaded
 }

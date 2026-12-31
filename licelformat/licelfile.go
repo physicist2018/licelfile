@@ -13,6 +13,9 @@ import (
 
 const (
 	LICEL_MAX_HEADER_LEN = 80
+	// S2A_WINDOW — число последних точек аналогового сигнала, по которым
+	// оценивается дисперсия шума для синтетического канала S2A.
+	S2A_WINDOW = 400
 )
 
 // LicelFile — структура, представляющая единичное измерение
@@ -173,8 +176,177 @@ func loadFromReader(r *bufio.Reader) (LicelFile, error) {
 		}
 	}
 
+	addErrorEstimateProfiles(&licf)
+
 	licf.FileLoaded = true
 	return licf, nil
+}
+
+// addErrorEstimateProfiles добавляет к licf.Profiles синтетические каналы
+// дисперсии (σ²) для исходных фотонных (BC) и аналоговых (BT) каналов,
+// которым ещё не сопоставлен соответствующий S2C / S2A.
+//
+// Для каждой тройки (Wavelength, Polarization, NCrate), в которой есть BC
+// без парного S2C, добавляется профиль S2C со значениями Data[i] = N_i *
+// scaleFactor(BC), где N_i — число отсчётов в бине BC (восстановленное из
+// scaled-значения). Для пуассоновского счёта σ² = N_i.
+//
+// Для каждой тройки, в которой есть BT без парного S2A, добавляется профиль
+// S2A со значениями Data[i] = σ²_sample * (1 + 1/M_eff), где σ²_sample —
+// выборочная дисперсия последних M_eff = min(S2A_WINDOW, len(BT.Data))
+// точек BT-канала, а (1 + 1/M_eff) — поправка Бесселя.
+//
+// Метаданные производных каналов копируются из исходного; Data[i] приведены
+// в шкалу исходного канала, чтобы единицы измерения совпадали. Существующие
+// S2C / S2A не заменяются и не дублируются.
+func addErrorEstimateProfiles(licf *LicelFile) {
+	existing := varianceKeys(licf.Profiles)
+
+	out := make(LicelProfilesList, 0, len(licf.Profiles)+4)
+	for _, p := range licf.Profiles {
+		out = append(out, p)
+		switch p.DeviceID {
+		case "BC":
+			key := varianceKey{
+				DeviceID:     "S2C",
+				Wavelength:   p.Wavelength,
+				Polarization: p.Polarization,
+				NCrate:       p.NCrate,
+			}
+			if _, ok := existing[key]; ok {
+				continue
+			}
+			s2c := makeS2C(&p)
+			out = append(out, s2c)
+			existing[key] = struct{}{}
+		case "BT":
+			key := varianceKey{
+				DeviceID:     "S2A",
+				Wavelength:   p.Wavelength,
+				Polarization: p.Polarization,
+				NCrate:       p.NCrate,
+			}
+			if _, ok := existing[key]; ok {
+				continue
+			}
+			s2a := makeS2A(&p)
+			out = append(out, s2a)
+			existing[key] = struct{}{}
+		}
+	}
+	licf.Profiles = out
+	licf.NDatasets = len(out)
+}
+
+type varianceKey struct {
+	DeviceID     string
+	Wavelength   float64
+	Polarization string
+	NCrate       int
+}
+
+// varianceKeys возвращает множество ключей уже существующих S2C / S2A.
+func varianceKeys(profiles LicelProfilesList) map[varianceKey]struct{} {
+	m := make(map[varianceKey]struct{})
+	for _, p := range profiles {
+		if p.DeviceID == "S2C" || p.DeviceID == "S2A" {
+			m[varianceKey{
+				DeviceID:     p.DeviceID,
+				Wavelength:   p.Wavelength,
+				Polarization: p.Polarization,
+				NCrate:       p.NCrate,
+			}] = struct{}{}
+		}
+	}
+	return m
+}
+
+// makeS2C создаёт синтетический канал дисперсии фотонного счёта на основе
+// исходного BC-канала. Дисперсия (σ² = N_i) пересчитывается в scaled-шкалу
+// исходного канала, чтобы единицы Data совпадали.
+func makeS2C(src *LicelProfile) LicelProfile {
+	n := len(src.Data)
+	scale := src.scaleFactor()
+	data := make([]float64, n)
+	for i, v := range src.Data {
+		n := v / scale
+		if n < 0 {
+			n = 0
+		}
+		data[i] = n * scale
+	}
+	return LicelProfile{
+		Active:       src.Active,
+		Photon:       true,
+		LaserType:    src.LaserType,
+		NDataPoints:  n,
+		Reserved:     src.Reserved,
+		HighVoltage:  src.HighVoltage,
+		BinWidth:     src.BinWidth,
+		Wavelength:   src.Wavelength,
+		Polarization: src.Polarization,
+		BinShift:     src.BinShift,
+		DecBinShift:  src.DecBinShift,
+		AdcBits:      src.AdcBits,
+		NShots:       src.NShots,
+		DiscrLevel:   src.DiscrLevel,
+		DeviceID:     "S2C",
+		NCrate:       src.NCrate,
+		Data:         data,
+	}
+}
+
+// makeS2A создаёт синтетический канал дисперсии аналогового сигнала на основе
+// исходного BT-канала. σ² оценивается по последним M_eff = min(S2A_WINDOW, n)
+// точкам как σ²_sample = Σ(x - mean)² / M_eff, затем умножается на
+// (1 + 1/M_eff). Значение одинаково для всех бинов.
+func makeS2A(src *LicelProfile) LicelProfile {
+	n := len(src.Data)
+	m := S2A_WINDOW
+	if m > n {
+		m = n
+	}
+	tail := src.Data[n-m : n]
+	var mean float64
+	for _, v := range tail {
+		mean += v
+	}
+	mean /= float64(m)
+
+	var varSum float64
+	for _, v := range tail {
+		d := v - mean
+		varSum += d * d
+	}
+	var sigma2 float64
+	if m > 0 {
+		sigma2 = varSum / float64(m)
+	}
+	sigma2Unbiased := sigma2 * (1 + 1.0/float64(m))
+
+	data := make([]float64, n)
+	for i := range data {
+		data[i] = sigma2Unbiased
+	}
+	return LicelProfile{
+		Active:       src.Active,
+		Photon:       false,
+		LaserType:    src.LaserType,
+		NDataPoints:  n,
+		Reserved:     src.Reserved,
+		HighVoltage:  src.HighVoltage,
+		BinWidth:     src.BinWidth,
+		Wavelength:   src.Wavelength,
+		Polarization: src.Polarization,
+		BinShift:     src.BinShift,
+		DecBinShift:  src.DecBinShift,
+		AdcBits:      src.AdcBits,
+		NShots:       src.NShots,
+		DiscrLevel:   src.DiscrLevel,
+		DeviceID:     "S2A",
+		NCrate:       src.NCrate,
+		Data:         data,
+	}
 }
 
 // readAndTrimLine — reads a line from reader and trims whitespace from right

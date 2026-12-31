@@ -112,10 +112,16 @@ func newLicelProfile(line string) (LicelProfile, error) {
 	if len(items[15]) < 3 {
 		return LicelProfile{}, fmt.Errorf("profile header: device field %q too short", items[15])
 	}
-	deviceID := items[15][:2]
-	nCrate, err := str2Int(items[15][2:])
+	// DeviceID теперь может быть 2 ("BC", "BT", "BG") или 3 ("S2C", "S2A") символа;
+	// NCrate всегда занимает последнюю позицию поля (одна десятичная цифра).
+	last := len(items[15]) - 1
+	if last < 1 {
+		return LicelProfile{}, fmt.Errorf("profile header: device field %q has no NCrate digit", items[15])
+	}
+	deviceID := items[15][:last]
+	nCrate, err := str2Int(items[15][last:])
 	if err != nil {
-		return LicelProfile{}, fmt.Errorf("parsing n crate %q: %w", items[15][2:], err)
+		return LicelProfile{}, fmt.Errorf("parsing n crate %q: %w", items[15][last:], err)
 	}
 
 	return LicelProfile{
@@ -142,13 +148,13 @@ func newLicelProfile(line string) (LicelProfile, error) {
 func (lp *LicelProfile) metadata() string {
 	var s string
 	if lp.Photon {
-		s = fmt.Sprintf(" %1d %1d %1d %05d %1d %04d %04.2f %05d.%1s %0d %0d %02d %03d %02d %06d %05.4f %2s%01d",
+		s = fmt.Sprintf(" %1d %1d %1d %05d %1d %04d %04.2f %05d.%1s %0d %0d %02d %03d %02d %06d %05.4f %3s%01d",
 			btoi(lp.Active), btoi(lp.Photon), lp.LaserType, lp.NDataPoints,
 			lp.Reserved[0], lp.HighVoltage, lp.BinWidth, int(lp.Wavelength), lp.Polarization,
 			lp.Reserved[1], lp.Reserved[2], lp.BinShift, lp.DecBinShift,
 			lp.AdcBits, lp.NShots, lp.DiscrLevel, lp.DeviceID, lp.NCrate)
 	} else {
-		s = fmt.Sprintf(" %1d %1d %1d %05d %1d %04d %04.2f %05d.%1s %0d %0d %02d %03d %02d %06d %05.3f %2s%01d",
+		s = fmt.Sprintf(" %1d %1d %1d %05d %1d %04d %04.2f %05d.%1s %0d %0d %02d %03d %02d %06d %05.3f %3s%01d",
 			btoi(lp.Active), btoi(lp.Photon), lp.LaserType, lp.NDataPoints,
 			lp.Reserved[0], lp.HighVoltage, lp.BinWidth, int(lp.Wavelength), lp.Polarization,
 			lp.Reserved[1], lp.Reserved[2], lp.BinShift, lp.DecBinShift,
@@ -200,6 +206,18 @@ func (lp *LicelProfile) IsAnalog() bool {
 // IsGlued возвращает true, если профиль является склеенным каналом (DeviceID == "BG").
 func (lp *LicelProfile) IsGlued() bool {
 	return lp.DeviceID == "BG"
+}
+
+// IsS2C возвращает true, если профиль — канал дисперсии (σ²) фотонного счёта
+// (DeviceID == "S2C"). Генерируется автоматически при чтении licel-файла.
+func (lp *LicelProfile) IsS2C() bool {
+	return lp.DeviceID == "S2C"
+}
+
+// IsS2A возвращает true, если профиль — канал дисперсии (σ²) аналогового сигнала
+// (DeviceID == "S2A"). Генерируется автоматически при чтении licel-файла.
+func (lp *LicelProfile) IsS2A() bool {
+	return lp.DeviceID == "S2A"
 }
 
 // SetMaxDist обрезает данные профиля до дальности alt (метры).
