@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -72,6 +73,19 @@ func NewLicelPackFromZip(zipPath string) (*LicelPack, error) {
 	defer zr.Close()
 
 	for _, f := range zr.File {
+		// Skip dotfiles (e.g. .DS_Store, ._* macOS metadata) that
+		// sometimes ride along inside zip archives. Check every path
+		// component so entries like "sub/.DS_Store" are also skipped.
+		skip := false
+		for _, part := range strings.Split(f.Name, "/") {
+			if strings.HasPrefix(part, ".") {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
 		if !isValidFilename(f.Name) {
 			continue
 		}

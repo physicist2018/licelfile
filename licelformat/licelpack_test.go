@@ -1,7 +1,9 @@
 package licelformat
 
 import (
+	"archive/zip"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -16,6 +18,42 @@ func TestIsValidFilename(t *testing.T) {
 	assert.True(t, isValidFilename("a12345.678901"))
 	assert.False(t, isValidFilename("b12345"))
 	assert.False(t, isValidFilename(""))
+}
+
+// TestNewLicelPackFromZip_SkipsDotfiles verifies that dotfile entries
+// (e.g. macOS .DS_Store, ._* AppleDouble metadata) bundled inside a
+// zip archive do not break NewLicelPackFromZip and are silently
+// skipped.
+func TestNewLicelPackFromZip_SkipsDotfiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	zipPath := filepath.Join(tmpDir, "with-ds.zip")
+
+	zf, err := os.Create(zipPath)
+	require.NoError(t, err)
+	zw := zip.NewWriter(zf)
+
+	// Drop a .DS_Store entry that, if read, would crash the Licel parser.
+	ds, err := zw.Create(".DS_Store")
+	require.NoError(t, err)
+	_, err = ds.Write([]byte{0x00, 0x0f, 0x00, 0x20, 0x00, 0x62}) // bogus header
+	require.NoError(t, err)
+
+	// And a real Licel file from the testdata corpus.
+	good, err := zw.Create("b2021019.223500")
+	require.NoError(t, err)
+	licelBytes, err := os.ReadFile(filepath.Join("..", "testdata", "b2021019.223500"))
+	require.NoError(t, err)
+	_, err = good.Write(licelBytes)
+	require.NoError(t, err)
+
+	require.NoError(t, zw.Close())
+	require.NoError(t, zf.Close())
+
+	pack, err := NewLicelPackFromZip(zipPath)
+	require.NoError(t, err, "dotfiles must be silently skipped")
+	require.Len(t, pack.Data, 1)
+	_, ok := pack.Data["/b2021019.223500"]
+	assert.True(t, ok)
 }
 
 func TestSelectProfiles(t *testing.T) {
