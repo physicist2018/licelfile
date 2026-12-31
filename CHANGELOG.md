@@ -2,6 +2,46 @@
 
 ## Changelog
 
+## [v2.8.0] — 2026-12-31
+
+### Added
+
+- **Синтетические каналы дисперсии при чтении `.licel`**: `LoadLicelFile` теперь
+  автоматически дописывает парные каналы дисперсии (σ²) для каждого исходного
+  фотонного (`BC`) и аналогового (`BT`) канала, у которого нет пары.
+  - `S2C` соответствует `BC`: `Data[i] = N_i · scaleFactor(BC)`,
+    где `N_i = max(0, BC.Data[i] / scaleFactor(BC))` — оценка числа
+    отсчётов в бине. Для пуассоновского счёта σ² = N_i.
+  - `S2A` соответствует `BT`: `Data[i] = σ²_sample · (1 + 1/M_eff)`,
+    где `σ²_sample = Σ(x − mean)² / M_eff` по последним
+    `M_eff = min(S2A_WINDOW=400, len(BT.Data))` точкам BT-канала.
+    Значение одинаково для всех бинов.
+  - Совпадение определяется ключом
+    `(DeviceID ∈ {S2C, S2A}, Wavelength, Polarization, NCrate)`;
+    уже существующие S2C/S2A не заменяются и не дублируются.
+  - Метаданные синтетических каналов (`Active`, `LaserType`, `HighVoltage`,
+    `BinWidth`, `Wavelength`, `Polarization`, `BinShift`, `DecBinShift`,
+    `AdcBits`, `NShots`, `DiscrLevel`, `NCrate`) копируются из исходного
+    канала, чтобы сохранить единицы измерения.
+  - `LicelFile.NDatasets` пересчитывается под новое число профилей после
+    добавления синтетических пар.
+- **`LicelProfile.IsS2C()` / `IsS2A()`** — предикаты для новых каналов
+  дисперсии (по аналогии с `IsPhoton`/`IsAnalog`/`IsGlued`).
+- **Формат метаданных**: поле `DeviceID` теперь занимает 3 символа вместо 2,
+  чтобы вмещать `S2C`/`S2A`. Парсер совместим со старыми 2-символьными ID
+  (`BC`, `BT`, `BG`): последняя цифра поля всегда интерпретируется как
+  `NCrate`.
+
+### Tests
+
+- `TestLoadLicelFile_AddsS2CForPhotonChannel`,
+  `TestLoadLicelFile_AddsS2AForAnalogChannel`,
+  `TestLoadLicelFile_LeavesExistingVariancesAlone`,
+  `TestLoadLicelFile_NoPhotonOrAnalog_NoVarianceChannels`,
+  `TestLoadLicelFile_S2CValuesMatchCounts`,
+  `TestLoadLicelFile_S2AValuesMatchVariance`,
+  `TestLicelFile_Save_RoundtripWithErrorEstimates`.
+
 ## [v2.7.0] — 2026-12-31
 
 ### Changed
