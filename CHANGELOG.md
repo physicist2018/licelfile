@@ -2,6 +2,19 @@
 
 ## Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **NetCDF3 backend**: `licelformat` now uses
+  [`github.com/physicist2018/netcdf3-go`](https://github.com/physicist2018/netcdf3-go)
+  instead of `github.com/batchatco/go-native-netcdf`. The public API
+  of `SaveToNetCDF3` and `LoadLicelPackFromNetCDF3` is unchanged; the
+  on-disk format remains NetCDF-3 Classic (CDF-1).
+- **`go.mod`**: Go version bumped to 1.27.5 (required by netcdf3-go).
+- **License**: project relicensed to **GPL-3.0-or-later** (SPDX:
+  `GPL-3.0-or-later`) to match the new dependency.
+
 ## [v2.6.0] — 2026-06-11
 
 ### Changed

@@ -259,4 +259,7 @@ Global attributes: `Conventions = CF-1.8`, `source = licelformat v1`, `licelform
 
 ## License
 
-LGPL V3.
+GNU GPL v3.0 or later (SPDX: `GPL-3.0-or-later`).
+
+This project links against [`github.com/physicist2018/netcdf3-go`](https://github.com/physicist2018/netcdf3-go),
+which is distributed under the same terms.

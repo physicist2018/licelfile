@@ -1,38 +1,30 @@
 package licelformat
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"time"
 
-	"github.com/batchatco/go-native-netcdf/netcdf"
-	"github.com/batchatco/go-native-netcdf/netcdf/api"
-	"github.com/batchatco/go-native-netcdf/netcdf/util"
+	netcdf3 "github.com/physicist2018/netcdf3-go"
 )
 
 // ─── helpers for building variable attributes ───────────────────────────────
 
-type attrBuilder struct {
-	keys []string
-	vals map[string]any
+// putAttrStr stores a Char attribute (text) on the given variable.
+func putAttrStr(f *netcdf3.File, varName, name, value string) error {
+	return f.PutVarAttr(varName, name, netcdf3.Char, value)
 }
 
-func newAttrs() *attrBuilder {
-	return &attrBuilder{vals: make(map[string]any)}
+// putAttrFloat64 stores a Double attribute on the given variable.
+func putAttrFloat64(f *netcdf3.File, varName, name string, value float64) error {
+	return f.PutVarAttr(varName, name, netcdf3.Double, value)
 }
 
-func (ab *attrBuilder) add(k string, v any) *attrBuilder {
-	ab.keys = append(ab.keys, k)
-	ab.vals[k] = v
-	return ab
-}
-
-func (ab *attrBuilder) build() (api.AttributeMap, error) {
-	if len(ab.keys) == 0 {
-		return nil, nil
-	}
-	return util.NewOrderedMap(ab.keys, ab.vals)
+// putAttrInt32 stores an Int attribute on the given variable.
+func putAttrInt32(f *netcdf3.File, varName, name string, value int32) error {
+	return f.PutVarAttr(varName, name, netcdf3.Int, value)
 }
 
 // ─── SaveToNetCDF3 – saves LicelPack as NetCDF3 (CDF 64-bit) ────────────────
@@ -85,26 +77,40 @@ func (lp *LicelPack) SaveToNetCDF3(fname string) error {
 		return fmt.Errorf("no profiles in the pack")
 	}
 
-	cw, err := netcdf.OpenWriter(fname, netcdf.KindCDF)
+	f, err := netcdf3.Create(fname)
 	if err != nil {
 		return fmt.Errorf("creating netcdf3 file: %w", err)
 	}
-	defer cw.Close()
+	defer f.Close()
 
 	// --- Global attributes ---
-	ga, err := newAttrs().
-		add("Conventions", "CF-1.8").
-		add("source", "licelformat v1").
-		add("licelformat_version", int32(1)).
-		build()
-	if err != nil {
-		return fmt.Errorf("global attributes: %w", err)
+	if err := f.PutAttr("Conventions", netcdf3.Char, "CF-1.8"); err != nil {
+		return fmt.Errorf("global attribute Conventions: %w", err)
 	}
-	if ga != nil {
-		if err := cw.AddAttributes(ga); err != nil {
-			return fmt.Errorf("add global attributes: %w", err)
-		}
+	if err := f.PutAttr("source", netcdf3.Char, "licelformat v1"); err != nil {
+		return fmt.Errorf("global attribute source: %w", err)
 	}
+	if err := f.PutAttr("licelformat_version", netcdf3.Int, int32(1)); err != nil {
+		return fmt.Errorf("global attribute licelformat_version: %w", err)
+	}
+
+	// --- Dimensions ---
+	if _, err := f.DefDim("file", nfiles); err != nil {
+		return fmt.Errorf("define dim file: %w", err)
+	}
+	if _, err := f.DefDim("profile", nprofiles); err != nil {
+		return fmt.Errorf("define dim profile: %w", err)
+	}
+	if _, err := f.DefDim("range", maxRange); err != nil {
+		return fmt.Errorf("define dim range: %w", err)
+	}
+
+	dimFile := []string{"file"}
+	dimProfile := []string{"profile"}
+	dimRange := []string{"range"}
+	dimStringFile := []string{"file", "string_length"}
+	dimStringProfile := []string{"profile", "string_length"}
+	dimSignal := []string{"profile", "range"}
 
 	// --- File-level slices ---
 	filenames := make([]string, nfiles)
@@ -185,6 +191,21 @@ func (lp *LicelPack) SaveToNetCDF3(fname string) error {
 		reserved2[j] = int32(fe.profile.Reserved[2])
 	}
 
+	// --- Dimensions (string_length) ---
+	// string_length holds the widest string across our string-valued
+	// variables. We use a single width per file so every char-array
+	// variable can share the same secondary dim — this matches the
+	// schema produced by the previous NetCDF library.
+	strWidth := 1
+	for _, s := range append(append(append(filenames, sites...), polarizations...), deviceIDs...) {
+		if len(s) > strWidth {
+			strWidth = len(s)
+		}
+	}
+	if _, err := f.DefDim("string_length", strWidth); err != nil {
+		return fmt.Errorf("define dim string_length: %w", err)
+	}
+
 	// --- Signal: 2D NaN-padded ---
 	signal := make([][]float64, nprofiles)
 	for j, fe := range flat {
@@ -208,296 +229,548 @@ func (lp *LicelPack) SaveToNetCDF3(fname string) error {
 		rangeVals[k] = float64(k) * firstBW
 	}
 
-	dimFile := []string{"file"}
-	dimProfile := []string{"profile"}
-	dimRange := []string{"range"}
-	dimSignal := []string{"profile", "range"}
-
 	// ── File-level variables ──────────────────────────────────────────────────
 
-	if err := addStrVar(cw, "file_name", filenames, dimFile, "original file name"); err != nil {
+	if err := defineStrVar(f, "file_name", netcdf3.Char, dimStringFile, "original file name"); err != nil {
 		return err
 	}
-	if err := addStrVar(cw, "site", sites, dimFile, "measurement site"); err != nil {
+	if err := defineStrVar(f, "site", netcdf3.Char, dimStringFile, "measurement site"); err != nil {
 		return err
 	}
-	if err := addFloatVarWithCalendar(cw, "start_time", startTimes, dimFile,
-		"measurement start time", "seconds since 1970-01-01 00:00:00 UTC", "standard", math.NaN()); err != nil {
+	if err := defineFloatVarWithCalendar(f, "start_time", dimFile,
+		"measurement start time", "seconds since 1970-01-01 00:00:00 UTC"); err != nil {
 		return err
 	}
-	if err := addFloatVarWithCalendar(cw, "stop_time", stopTimes, dimFile,
-		"measurement stop time", "seconds since 1970-01-01 00:00:00 UTC", "standard", math.NaN()); err != nil {
+	if err := defineFloatVarWithCalendar(f, "stop_time", dimFile,
+		"measurement stop time", "seconds since 1970-01-01 00:00:00 UTC"); err != nil {
 		return err
 	}
-	if err := addFloatVar(cw, "longitude", longitudes, dimFile, "longitude", "degrees_east", math.NaN()); err != nil {
+	if err := defineFloatVar(f, "longitude", dimFile, "longitude", "degrees_east"); err != nil {
 		return err
 	}
-	if err := addFloatVar(cw, "latitude", latitudes, dimFile, "latitude", "degrees_north", math.NaN()); err != nil {
+	if err := defineFloatVar(f, "latitude", dimFile, "latitude", "degrees_north"); err != nil {
 		return err
 	}
-	if err := addFloatVar(cw, "altitude", altitudes, dimFile, "lidar altitude above sea level", "meters", math.NaN()); err != nil {
+	if err := defineFloatVar(f, "altitude", dimFile, "lidar altitude above sea level", "meters"); err != nil {
 		return err
 	}
-	if err := addFloatVar(cw, "zenith", zeniths, dimFile, "zenith angle", "degrees", math.NaN()); err != nil {
+	if err := defineFloatVar(f, "zenith", dimFile, "zenith angle", "degrees"); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "laser1_nshots", l1ns, dimFile, "laser 1 number of shots", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "laser1_nshots", dimFile, "laser 1 number of shots", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "laser1_freq", l1f, dimFile, "laser 1 frequency", "Hz", int32(-1)); err != nil {
+	if err := defineIntVar(f, "laser1_freq", dimFile, "laser 1 frequency", "Hz"); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "laser2_nshots", l2ns, dimFile, "laser 2 number of shots", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "laser2_nshots", dimFile, "laser 2 number of shots", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "laser2_freq", l2f, dimFile, "laser 2 frequency", "Hz", int32(-1)); err != nil {
+	if err := defineIntVar(f, "laser2_freq", dimFile, "laser 2 frequency", "Hz"); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "laser3_nshots", l3ns, dimFile, "laser 3 number of shots", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "laser3_nshots", dimFile, "laser 3 number of shots", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "laser3_freq", l3f, dimFile, "laser 3 frequency", "Hz", int32(-1)); err != nil {
+	if err := defineIntVar(f, "laser3_freq", dimFile, "laser 3 frequency", "Hz"); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "ndatasets", ndss, dimFile, "number of datasets (profiles) per file", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "ndatasets", dimFile, "number of datasets (profiles) per file", ""); err != nil {
 		return err
 	}
 
 	// ── Profile-level variables ───────────────────────────────────────────────
 
-	if err := addIntVar(cw, "file_index", fileIdxs, dimProfile, "index of the parent file", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "file_index", dimProfile, "index of the parent file", ""); err != nil {
 		return err
 	}
-	if err := addFloatVar(cw, "wavelength", wavelengths, dimProfile, "laser wavelength", "nanometers", math.NaN()); err != nil {
+	if err := defineFloatVar(f, "wavelength", dimProfile, "laser wavelength", "nanometers"); err != nil {
 		return err
 	}
-	if err := addStrVar(cw, "polarization", polarizations, dimProfile, "polarization channel"); err != nil {
+	if err := defineStrVar(f, "polarization", netcdf3.Char, dimStringProfile, "polarization channel"); err != nil {
 		return err
 	}
-	if err := addFloatVar(cw, "bin_width", binWidths, dimProfile, "range bin width", "meters", math.NaN()); err != nil {
+	if err := defineFloatVar(f, "bin_width", dimProfile, "range bin width", "meters"); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "nshots", nshots, dimProfile, "number of laser shots", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "nshots", dimProfile, "number of laser shots", ""); err != nil {
 		return err
 	}
-	if err := addStrVar(cw, "device_id", deviceIDs, dimProfile, "device identifier"); err != nil {
+	if err := defineStrVar(f, "device_id", netcdf3.Char, dimStringProfile, "device identifier"); err != nil {
 		return err
 	}
-	if err := addIntVarWithFlags(cw, "is_photon", isPhotons, dimProfile,
-		"photon counting channel flag", "", int32(-1)); err != nil {
+	if err := defineIntVarWithFlags(f, "is_photon", dimProfile,
+		"photon counting channel flag", ""); err != nil {
 		return err
 	}
-	if err := addFloatVar(cw, "discr_level", discrLevels, dimProfile, "discriminator level", "millivolts", math.NaN()); err != nil {
+	if err := defineFloatVar(f, "discr_level", dimProfile, "discriminator level", "millivolts"); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "adc_bits", adcBits, dimProfile, "ADC resolution", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "adc_bits", dimProfile, "ADC resolution", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "active", actives, dimProfile, "channel active flag", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "active", dimProfile, "channel active flag", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "laser_type", laserTypes, dimProfile, "laser index", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "laser_type", dimProfile, "laser index", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "high_voltage", highVoltages, dimProfile, "PMT high voltage", "volts", int32(-1)); err != nil {
+	if err := defineIntVar(f, "high_voltage", dimProfile, "PMT high voltage", "volts"); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "bin_shift", binShifts, dimProfile, "", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "bin_shift", dimProfile, "", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "dec_bin_shift", decBinShifts, dimProfile, "", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "dec_bin_shift", dimProfile, "", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "n_crate", nCrates, dimProfile, "", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "n_crate", dimProfile, "", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "reserved_0", reserved0, dimProfile, "", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "reserved_0", dimProfile, "", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "reserved_1", reserved1, dimProfile, "", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "reserved_1", dimProfile, "", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "reserved_2", reserved2, dimProfile, "", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "reserved_2", dimProfile, "", ""); err != nil {
 		return err
 	}
-	if err := addIntVar(cw, "npoints", npoints, dimProfile, "number of valid data points", "", int32(-1)); err != nil {
+	if err := defineIntVar(f, "npoints", dimProfile, "number of valid data points", ""); err != nil {
 		return err
 	}
 
 	// ── Range coordinate ──────────────────────────────────────────────────────
 
-	if err := addFloatVar(cw, "range", rangeVals, dimRange, "range from lidar", "meters", math.NaN()); err != nil {
+	if err := defineFloatVar(f, "range", dimRange, "range from lidar", "meters"); err != nil {
 		return err
 	}
 
 	// ── Signal (2D) ───────────────────────────────────────────────────────────
 
-	attrs, err := newAttrs().add("long_name", "lidar signal").add("units", "millivolts").add("FillValue", math.NaN()).add("cell_methods", "range: mean").build()
-	if err != nil {
-		return fmt.Errorf("signal attrs: %w", err)
+	if _, err := f.DefVar("signal", netcdf3.Double, dimSignal); err != nil {
+		return fmt.Errorf("define signal: %w", err)
 	}
-	if err := cw.AddVar("signal", api.Variable{
-		Values:     signal,
-		Dimensions: dimSignal,
-		Attributes: attrs,
-	}); err != nil {
+	if err := putAttrStr(f, "signal", "long_name", "lidar signal"); err != nil {
+		return err
+	}
+	if err := putAttrStr(f, "signal", "units", "millivolts"); err != nil {
+		return err
+	}
+	if err := putAttrFloat64(f, "signal", "FillValue", math.NaN()); err != nil {
+		return err
+	}
+	if err := putAttrStr(f, "signal", "cell_methods", "range: mean"); err != nil {
 		return err
 	}
 
+	// --- Write data ---
+	if err := writeChar2D(f, "file_name", filenames, nfiles, strWidth); err != nil {
+		return err
+	}
+	if err := writeChar2D(f, "site", sites, nfiles, strWidth); err != nil {
+		return err
+	}
+	if err := f.WriteVar("start_time", startTimes); err != nil {
+		return fmt.Errorf("write start_time: %w", err)
+	}
+	if err := f.WriteVar("stop_time", stopTimes); err != nil {
+		return fmt.Errorf("write stop_time: %w", err)
+	}
+	if err := f.WriteVar("longitude", longitudes); err != nil {
+		return fmt.Errorf("write longitude: %w", err)
+	}
+	if err := f.WriteVar("latitude", latitudes); err != nil {
+		return fmt.Errorf("write latitude: %w", err)
+	}
+	if err := f.WriteVar("altitude", altitudes); err != nil {
+		return fmt.Errorf("write altitude: %w", err)
+	}
+	if err := f.WriteVar("zenith", zeniths); err != nil {
+		return fmt.Errorf("write zenith: %w", err)
+	}
+	if err := f.WriteVar("laser1_nshots", l1ns); err != nil {
+		return fmt.Errorf("write laser1_nshots: %w", err)
+	}
+	if err := f.WriteVar("laser1_freq", l1f); err != nil {
+		return fmt.Errorf("write laser1_freq: %w", err)
+	}
+	if err := f.WriteVar("laser2_nshots", l2ns); err != nil {
+		return fmt.Errorf("write laser2_nshots: %w", err)
+	}
+	if err := f.WriteVar("laser2_freq", l2f); err != nil {
+		return fmt.Errorf("write laser2_freq: %w", err)
+	}
+	if err := f.WriteVar("laser3_nshots", l3ns); err != nil {
+		return fmt.Errorf("write laser3_nshots: %w", err)
+	}
+	if err := f.WriteVar("laser3_freq", l3f); err != nil {
+		return fmt.Errorf("write laser3_freq: %w", err)
+	}
+	if err := f.WriteVar("ndatasets", ndss); err != nil {
+		return fmt.Errorf("write ndatasets: %w", err)
+	}
+
+	if err := f.WriteVar("file_index", fileIdxs); err != nil {
+		return fmt.Errorf("write file_index: %w", err)
+	}
+	if err := f.WriteVar("wavelength", wavelengths); err != nil {
+		return fmt.Errorf("write wavelength: %w", err)
+	}
+	if err := writeChar2D(f, "polarization", polarizations, nprofiles, strWidth); err != nil {
+		return err
+	}
+	if err := f.WriteVar("bin_width", binWidths); err != nil {
+		return fmt.Errorf("write bin_width: %w", err)
+	}
+	if err := f.WriteVar("nshots", nshots); err != nil {
+		return fmt.Errorf("write nshots: %w", err)
+	}
+	if err := writeChar2D(f, "device_id", deviceIDs, nprofiles, strWidth); err != nil {
+		return err
+	}
+	if err := f.WriteVar("is_photon", isPhotons); err != nil {
+		return fmt.Errorf("write is_photon: %w", err)
+	}
+	if err := f.WriteVar("discr_level", discrLevels); err != nil {
+		return fmt.Errorf("write discr_level: %w", err)
+	}
+	if err := f.WriteVar("adc_bits", adcBits); err != nil {
+		return fmt.Errorf("write adc_bits: %w", err)
+	}
+	if err := f.WriteVar("active", actives); err != nil {
+		return fmt.Errorf("write active: %w", err)
+	}
+	if err := f.WriteVar("laser_type", laserTypes); err != nil {
+		return fmt.Errorf("write laser_type: %w", err)
+	}
+	if err := f.WriteVar("high_voltage", highVoltages); err != nil {
+		return fmt.Errorf("write high_voltage: %w", err)
+	}
+	if err := f.WriteVar("bin_shift", binShifts); err != nil {
+		return fmt.Errorf("write bin_shift: %w", err)
+	}
+	if err := f.WriteVar("dec_bin_shift", decBinShifts); err != nil {
+		return fmt.Errorf("write dec_bin_shift: %w", err)
+	}
+	if err := f.WriteVar("n_crate", nCrates); err != nil {
+		return fmt.Errorf("write n_crate: %w", err)
+	}
+	if err := f.WriteVar("reserved_0", reserved0); err != nil {
+		return fmt.Errorf("write reserved_0: %w", err)
+	}
+	if err := f.WriteVar("reserved_1", reserved1); err != nil {
+		return fmt.Errorf("write reserved_1: %w", err)
+	}
+	if err := f.WriteVar("reserved_2", reserved2); err != nil {
+		return fmt.Errorf("write reserved_2: %w", err)
+	}
+	if err := f.WriteVar("npoints", npoints); err != nil {
+		return fmt.Errorf("write npoints: %w", err)
+	}
+
+	if err := f.WriteVar("range", rangeVals); err != nil {
+		return fmt.Errorf("write range: %w", err)
+	}
+
+	if err := f.WriteVarN("signal", signal); err != nil {
+		return fmt.Errorf("write signal: %w", err)
+	}
+
+	if err := f.Write(); err != nil {
+		return fmt.Errorf("finalise netcdf3 file: %w", err)
+	}
 	return nil
 }
 
 // ─── variable-adding helpers ─────────────────────────────────────────────────
 
-func addStrVar(cw api.Writer, name string, values []string, dims []string, longName string) error {
-	attrs, err := newAttrs().add("long_name", longName).build()
-	if err != nil {
+// defineStrVar declares a Char (text) variable and attaches long_name.
+func defineStrVar(f *netcdf3.File, name string, _ netcdf3.Type, dims []string, longName string) error {
+	if _, err := f.DefVar(name, netcdf3.Char, dims); err != nil {
+		return fmt.Errorf("define %s: %w", name, err)
+	}
+	if err := putAttrStr(f, name, "long_name", longName); err != nil {
 		return fmt.Errorf("%s attrs: %w", name, err)
 	}
-	return cw.AddVar(name, api.Variable{
-		Values:     values,
-		Dimensions: dims,
-		Attributes: attrs,
-	})
+	return nil
 }
 
-func addFloatVar(cw api.Writer, name string, values []float64, dims []string, longName, units string, fillValue float64) error {
-	ab := newAttrs().add("long_name", longName)
+// defineFloatVar declares a Double variable with long_name, units, FillValue=NaN.
+func defineFloatVar(f *netcdf3.File, name string, dims []string, longName, units string) error {
+	if _, err := f.DefVar(name, netcdf3.Double, dims); err != nil {
+		return fmt.Errorf("define %s: %w", name, err)
+	}
+	if err := putAttrStr(f, name, "long_name", longName); err != nil {
+		return fmt.Errorf("%s attrs: %w", name, err)
+	}
 	if units != "" {
-		ab = ab.add("units", units)
+		if err := putAttrStr(f, name, "units", units); err != nil {
+			return fmt.Errorf("%s attrs: %w", name, err)
+		}
 	}
-	ab = ab.add("FillValue", fillValue)
-	attrs, err := ab.build()
-	if err != nil {
+	if err := putAttrFloat64(f, name, "FillValue", math.NaN()); err != nil {
 		return fmt.Errorf("%s attrs: %w", name, err)
 	}
-	return cw.AddVar(name, api.Variable{
-		Values:     values,
-		Dimensions: dims,
-		Attributes: attrs,
-	})
+	return nil
 }
 
-func addIntVar(cw api.Writer, name string, values []int32, dims []string, longName, units string, fillValue int32) error {
-	ab := newAttrs().add("long_name", longName)
+// defineIntVar declares an Int variable with long_name, units (optional), FillValue=-1.
+func defineIntVar(f *netcdf3.File, name string, dims []string, longName, units string) error {
+	if _, err := f.DefVar(name, netcdf3.Int, dims); err != nil {
+		return fmt.Errorf("define %s: %w", name, err)
+	}
+	if err := putAttrStr(f, name, "long_name", longName); err != nil {
+		return fmt.Errorf("%s attrs: %w", name, err)
+	}
 	if units != "" {
-		ab = ab.add("units", units)
+		if err := putAttrStr(f, name, "units", units); err != nil {
+			return fmt.Errorf("%s attrs: %w", name, err)
+		}
 	}
-	ab = ab.add("FillValue", fillValue)
-	attrs, err := ab.build()
-	if err != nil {
+	if err := putAttrInt32(f, name, "FillValue", int32(-1)); err != nil {
 		return fmt.Errorf("%s attrs: %w", name, err)
 	}
-	return cw.AddVar(name, api.Variable{
-		Values:     values,
-		Dimensions: dims,
-		Attributes: attrs,
-	})
+	return nil
 }
 
-func addFloatVarWithCalendar(cw api.Writer, name string, values []float64, dims []string, longName, units, calendar string, fillValue float64) error {
-	ab := newAttrs().add("long_name", longName).add("units", units).add("calendar", calendar).add("FillValue", fillValue)
-	attrs, err := ab.build()
-	if err != nil {
+// defineFloatVarWithCalendar declares a Double variable with calendar attribute.
+func defineFloatVarWithCalendar(f *netcdf3.File, name string, dims []string, longName, units string) error {
+	if _, err := f.DefVar(name, netcdf3.Double, dims); err != nil {
+		return fmt.Errorf("define %s: %w", name, err)
+	}
+	if err := putAttrStr(f, name, "long_name", longName); err != nil {
 		return fmt.Errorf("%s attrs: %w", name, err)
 	}
-	return cw.AddVar(name, api.Variable{
-		Values:     values,
-		Dimensions: dims,
-		Attributes: attrs,
-	})
+	if err := putAttrStr(f, name, "units", units); err != nil {
+		return fmt.Errorf("%s attrs: %w", name, err)
+	}
+	if err := putAttrStr(f, name, "calendar", "standard"); err != nil {
+		return fmt.Errorf("%s attrs: %w", name, err)
+	}
+	if err := putAttrFloat64(f, name, "FillValue", math.NaN()); err != nil {
+		return fmt.Errorf("%s attrs: %w", name, err)
+	}
+	return nil
 }
 
-func addIntVarWithFlags(cw api.Writer, name string, values []int32, dims []string, longName, units string, fillValue int32) error {
-	ab := newAttrs().add("long_name", longName)
+// defineIntVarWithFlags declares an Int variable with flag_values / flag_meanings.
+func defineIntVarWithFlags(f *netcdf3.File, name string, dims []string, longName, units string) error {
+	if _, err := f.DefVar(name, netcdf3.Int, dims); err != nil {
+		return fmt.Errorf("define %s: %w", name, err)
+	}
+	if err := putAttrStr(f, name, "long_name", longName); err != nil {
+		return fmt.Errorf("%s attrs: %w", name, err)
+	}
 	if units != "" {
-		ab = ab.add("units", units)
+		if err := putAttrStr(f, name, "units", units); err != nil {
+			return fmt.Errorf("%s attrs: %w", name, err)
+		}
 	}
-	ab = ab.add("FillValue", fillValue)
-	ab = ab.add("flag_values", "0, 1")
-	ab = ab.add("flag_meanings", "analog photon_counting")
-	attrs, err := ab.build()
-	if err != nil {
+	if err := putAttrInt32(f, name, "FillValue", int32(-1)); err != nil {
 		return fmt.Errorf("%s attrs: %w", name, err)
 	}
-	return cw.AddVar(name, api.Variable{
-		Values:     values,
-		Dimensions: dims,
-		Attributes: attrs,
-	})
+	if err := putAttrStr(f, name, "flag_values", "0, 1"); err != nil {
+		return fmt.Errorf("%s attrs: %w", name, err)
+	}
+	if err := putAttrStr(f, name, "flag_meanings", "analog photon_counting"); err != nil {
+		return fmt.Errorf("%s attrs: %w", name, err)
+	}
+	return nil
+}
+
+// writeChar2D writes a []string as a 2-D Char variable (rows × width).
+// Each row is padded with zero bytes. The variable must have been
+// declared with dims {nrows, string_length} before calling this helper.
+func writeChar2D(f *netcdf3.File, name string, values []string, nrows, width int) error {
+	flat := make([]int8, nrows*width)
+	for i, s := range values {
+		for j := 0; j < width; j++ {
+			var ch byte
+			if j < len(s) {
+				ch = s[j]
+			}
+			flat[i*width+j] = int8(ch)
+		}
+	}
+	return f.WriteVar(name, flat)
 }
 
 // ─── LoadLicelPackFromNetCDF3 – loads from NetCDF3 (CDF) ─────────────────────
 
 func LoadLicelPackFromNetCDF3(fname string) (*LicelPack, error) {
-	nc, err := netcdf.Open(fname)
+	f, err := netcdf3.Open(fname)
 	if err != nil {
 		return nil, fmt.Errorf("opening netcdf3 file: %w", err)
 	}
-	defer nc.Close()
+	defer f.Close()
 
 	// --- Read dimensions ---
-	nfiles, ok := nc.GetDimension("file")
-	if !ok || nfiles == 0 {
+	fileDim, ok := f.Dim("file")
+	if !ok {
+		return nil, fmt.Errorf("missing dimension \"file\"")
+	}
+	if fileDim.Len == 0 {
 		return &LicelPack{
 			Data: make(map[string]LicelFile),
 		}, nil
 	}
-	nprofiles, ok := nc.GetDimension("profile")
+	nfiles := fileDim.Len
+
+	profDim, ok := f.Dim("profile")
 	if !ok {
 		return nil, fmt.Errorf("missing dimension \"profile\"")
 	}
+	nprofiles := profDim.Len
 
 	// --- Read file-level variables ---
-	filenames := readStrings(nc, "file_name", int(nfiles))
-	sites := readStrings(nc, "site", int(nfiles))
-	startTimes := readFloat64s(nc, "start_time", int(nfiles))
-	stopTimes := readFloat64s(nc, "stop_time", int(nfiles))
-	altitudes := readFloat64s(nc, "altitude", int(nfiles))
-	longitudes := readFloat64s(nc, "longitude", int(nfiles))
-	latitudes := readFloat64s(nc, "latitude", int(nfiles))
-	zeniths := readFloat64s(nc, "zenith", int(nfiles))
-	l1ns := readInt32s(nc, "laser1_nshots", int(nfiles))
-	l1f := readInt32s(nc, "laser1_freq", int(nfiles))
-	l2ns := readInt32s(nc, "laser2_nshots", int(nfiles))
-	l2f := readInt32s(nc, "laser2_freq", int(nfiles))
-	l3ns := readInt32s(nc, "laser3_nshots", int(nfiles))
-	l3f := readInt32s(nc, "laser3_freq", int(nfiles))
-	ndss := readInt32s(nc, "ndatasets", int(nfiles))
+	filenames, err := readCharStrings(f, "file_name", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	sites, err := readCharStrings(f, "site", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	startTimes, err := readFloat64s(f, "start_time", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	stopTimes, err := readFloat64s(f, "stop_time", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	altitudes, err := readFloat64s(f, "altitude", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	longitudes, err := readFloat64s(f, "longitude", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	latitudes, err := readFloat64s(f, "latitude", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	zeniths, err := readFloat64s(f, "zenith", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	l1ns, err := readInt32s(f, "laser1_nshots", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	l1f, err := readInt32s(f, "laser1_freq", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	l2ns, err := readInt32s(f, "laser2_nshots", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	l2f, err := readInt32s(f, "laser2_freq", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	l3ns, err := readInt32s(f, "laser3_nshots", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	l3f, err := readInt32s(f, "laser3_freq", nfiles)
+	if err != nil {
+		return nil, err
+	}
+	ndss, err := readInt32s(f, "ndatasets", nfiles)
+	if err != nil {
+		return nil, err
+	}
 
 	// --- Read profile-level variables ---
-	fileIdxs := readInt32s(nc, "file_index", int(nprofiles))
-	wavelengths := readFloat64s(nc, "wavelength", int(nprofiles))
-	polarizations := readStrings(nc, "polarization", int(nprofiles))
-	binWidths := readFloat64s(nc, "bin_width", int(nprofiles))
-	nshots := readInt32s(nc, "nshots", int(nprofiles))
-	deviceIDs := readStrings(nc, "device_id", int(nprofiles))
-	isPhotons := readInt32s(nc, "is_photon", int(nprofiles))
-	discrLevels := readFloat64s(nc, "discr_level", int(nprofiles))
-	adcBits := readInt32s(nc, "adc_bits", int(nprofiles))
-	actives := readInt32s(nc, "active", int(nprofiles))
-	laserTypes := readInt32s(nc, "laser_type", int(nprofiles))
-	highVoltages := readInt32s(nc, "high_voltage", int(nprofiles))
-	binShifts := readInt32s(nc, "bin_shift", int(nprofiles))
-	decBinShifts := readInt32s(nc, "dec_bin_shift", int(nprofiles))
-	nCrates := readInt32s(nc, "n_crate", int(nprofiles))
-	npoints := readInt32s(nc, "npoints", int(nprofiles))
-	reserved0 := readInt32s(nc, "reserved_0", int(nprofiles))
-	reserved1 := readInt32s(nc, "reserved_1", int(nprofiles))
-	reserved2 := readInt32s(nc, "reserved_2", int(nprofiles))
+	fileIdxs, err := readInt32s(f, "file_index", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	wavelengths, err := readFloat64s(f, "wavelength", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	polarizations, err := readCharStrings(f, "polarization", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	binWidths, err := readFloat64s(f, "bin_width", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	nshots, err := readInt32s(f, "nshots", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	deviceIDs, err := readCharStrings(f, "device_id", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	isPhotons, err := readInt32s(f, "is_photon", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	discrLevels, err := readFloat64s(f, "discr_level", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	adcBits, err := readInt32s(f, "adc_bits", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	actives, err := readInt32s(f, "active", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	laserTypes, err := readInt32s(f, "laser_type", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	highVoltages, err := readInt32s(f, "high_voltage", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	binShifts, err := readInt32s(f, "bin_shift", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	decBinShifts, err := readInt32s(f, "dec_bin_shift", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	nCrates, err := readInt32s(f, "n_crate", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	npoints, err := readInt32s(f, "npoints", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	reserved0, err := readInt32s(f, "reserved_0", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	reserved1, err := readInt32s(f, "reserved_1", nprofiles)
+	if err != nil {
+		return nil, err
+	}
+	reserved2, err := readInt32s(f, "reserved_2", nprofiles)
+	if err != nil {
+		return nil, err
+	}
 
 	// --- Read signal (2D: profile × range) ---
-	signalVar, err := nc.GetVariable("signal")
-	if err != nil {
+	var signalRows [][]float64
+	if err := f.ReadVarN("signal", &signalRows); err != nil {
 		return nil, fmt.Errorf("reading signal: %w", err)
-	}
-	signalRows, ok := signalVar.Values.([][]float64)
-	if !ok {
-		return nil, fmt.Errorf("signal variable is not [][]float64, got %T", signalVar.Values)
 	}
 
 	// --- Build LicelPack ---
-	fileMap := make(map[int32]*LicelFile)
+	fileMap := make(map[int32]*LicelFile, nfiles)
 	var fileOrder []int32
 
 	for fi := int32(0); fi < int32(nfiles); fi++ {
@@ -599,38 +872,86 @@ func btoi32(b bool) int32 {
 	return 0
 }
 
-func readStrings(g api.Group, name string, size int) []string {
-	vr, err := g.GetVariable(name)
-	if err != nil || vr == nil {
-		return make([]string, size)
+// readCharStrings reads a 2-D Char variable (rows × width) and decodes
+// each row as a Go string. Trailing zero bytes are trimmed. If the
+// variable is missing, a zero-length string per requested record is
+// returned (matching the previous library's behaviour).
+func readCharStrings(f *netcdf3.File, name string, nstrings int) ([]string, error) {
+	v, ok := f.Var(name)
+	if !ok || v == nil {
+		out := make([]string, nstrings)
+		return out, nil
 	}
-	v, ok := vr.Values.([]string)
-	if !ok {
-		return make([]string, size)
+	if nstrings == 0 {
+		return []string{}, nil
 	}
-	return v
+	total := v.Size()
+	width := total / nstrings
+	if width == 0 {
+		width = 1
+	}
+	buf := make([]int8, total)
+	if err := f.Read(v, &buf); err != nil {
+		return nil, fmt.Errorf("reading %s: %w", name, err)
+	}
+	out := make([]string, nstrings)
+	for i := 0; i < nstrings; i++ {
+		lo := i * width
+		hi := lo + width
+		if hi > len(buf) {
+			hi = len(buf)
+		}
+		// trim trailing zero bytes (NetCDF C-string convention).
+		end := hi
+		for end > lo && buf[end-1] == 0 {
+			end--
+		}
+		b := make([]byte, end-lo)
+		for k := 0; k < end-lo; k++ {
+			b[k] = byte(buf[lo+k])
+		}
+		out[i] = string(b)
+	}
+	return out, nil
 }
 
-func readFloat64s(g api.Group, name string, size int) []float64 {
-	vr, err := g.GetVariable(name)
-	if err != nil || vr == nil {
-		return make([]float64, size)
+// readFloat64s reads a Double variable of the given element count.
+func readFloat64s(f *netcdf3.File, name string, size int) ([]float64, error) {
+	v, ok := f.Var(name)
+	if !ok || v == nil {
+		return make([]float64, size), nil
 	}
-	v, ok := vr.Values.([]float64)
-	if !ok {
-		return make([]float64, size)
+	out := make([]float64, v.Size())
+	if err := f.Read(v, &out); err != nil {
+		// Fall back to a sized slice if v.Size() doesn't match.
+		if errors.Is(err, netcdf3.ErrShapeMismatch) {
+			out = make([]float64, size)
+			if err := f.ReadAt(v, &out, 0); err != nil {
+				return nil, fmt.Errorf("reading %s: %w", name, err)
+			}
+			return out, nil
+		}
+		return nil, fmt.Errorf("reading %s: %w", name, err)
 	}
-	return v
+	return out, nil
 }
 
-func readInt32s(g api.Group, name string, size int) []int32 {
-	vr, err := g.GetVariable(name)
-	if err != nil || vr == nil {
-		return make([]int32, size)
+// readInt32s reads an Int variable of the given element count.
+func readInt32s(f *netcdf3.File, name string, size int) ([]int32, error) {
+	v, ok := f.Var(name)
+	if !ok || v == nil {
+		return make([]int32, size), nil
 	}
-	v, ok := vr.Values.([]int32)
-	if !ok {
-		return make([]int32, size)
+	out := make([]int32, v.Size())
+	if err := f.Read(v, &out); err != nil {
+		if errors.Is(err, netcdf3.ErrShapeMismatch) {
+			out = make([]int32, size)
+			if err := f.ReadAt(v, &out, 0); err != nil {
+				return nil, fmt.Errorf("reading %s: %w", name, err)
+			}
+			return out, nil
+		}
+		return nil, fmt.Errorf("reading %s: %w", name, err)
 	}
-	return v
+	return out, nil
 }
