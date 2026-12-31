@@ -208,6 +208,12 @@ func (lp *LicelProfile) IsGlued() bool {
 	return lp.DeviceID == "BG"
 }
 
+// IsS2G возвращает true, если профиль — канал дисперсии (σ²) склеенного сигнала
+// (DeviceID == "S2G"). Генерируется автоматически при вызове Glue.
+func (lp *LicelProfile) IsS2G() bool {
+	return lp.DeviceID == "S2G"
+}
+
 // IsS2C возвращает true, если профиль — канал дисперсии (σ²) фотонного счёта
 // (DeviceID == "S2C"). Генерируется автоматически при чтении licel-файла.
 func (lp *LicelProfile) IsS2C() bool {

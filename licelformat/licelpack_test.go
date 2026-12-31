@@ -573,12 +573,24 @@ func TestLicelPack_Glue_Success(t *testing.T) {
 	require.NoError(t, err)
 
 	f1 := lp.Data["f1"]
-	assert.Equal(t, 3, len(f1.Profiles))
-	assert.Equal(t, 3, f1.NDatasets)
+	assert.Equal(t, 4, len(f1.Profiles))
+	assert.Equal(t, 4, f1.NDatasets)
 
-	glued := f1.Profiles[2]
-	assert.Equal(t, "BG", glued.DeviceID)
-	assert.False(t, glued.Photon)
+	var bg, s2g *LicelProfile
+	for i := range f1.Profiles {
+		switch f1.Profiles[i].DeviceID {
+		case "BG":
+			bg = &f1.Profiles[i]
+		case "S2G":
+			s2g = &f1.Profiles[i]
+		}
+	}
+	require.NotNil(t, bg, "BG must be present after Glue")
+	require.NotNil(t, s2g, "S2G must be present after Glue")
+	assert.False(t, bg.Photon)
+	assert.False(t, s2g.Photon)
+	assert.Equal(t, bg.Wavelength, s2g.Wavelength)
+	assert.Equal(t, bg.Polarization, s2g.Polarization)
 }
 
 func TestLicelPack_Glue_MultipleFiles(t *testing.T) {
@@ -604,10 +616,11 @@ func TestLicelPack_Glue_MultipleFiles(t *testing.T) {
 	err := lp.Glue(532, 0, 22, "p") // idx2=2 для f1 (max=2.99), idx2=2 для f2 (max=2.99)
 	require.NoError(t, err)
 
-	assert.Equal(t, 3, len(lp.Data["f1"].Profiles))
-	assert.Equal(t, 3, lp.Data["f1"].NDatasets)
-	assert.Equal(t, 3, len(lp.Data["f2"].Profiles))
-	assert.Equal(t, 3, lp.Data["f2"].NDatasets)
+	// BT + BC + BG + S2G = 4 профиля.
+	assert.Equal(t, 4, len(lp.Data["f1"].Profiles))
+	assert.Equal(t, 4, lp.Data["f1"].NDatasets)
+	assert.Equal(t, 4, len(lp.Data["f2"].Profiles))
+	assert.Equal(t, 4, lp.Data["f2"].NDatasets)
 }
 
 func TestLicelPack_Glue_Error(t *testing.T) {
@@ -658,23 +671,50 @@ func TestLicelPack_Glue_ReplacesExisting(t *testing.T) {
 
 	err := lp.Glue(532, 15, 45, "p")
 	require.NoError(t, err)
-	require.Equal(t, 3, len(lp.Data["f1"].Profiles))
-	require.Equal(t, "BG", lp.Data["f1"].Profiles[2].DeviceID)
+	require.Equal(t, 4, len(lp.Data["f1"].Profiles))
 
-	oldBG := lp.Data["f1"].Profiles[2]
+	var bgIdx, s2gIdx int = -1, -1
+	for i, p := range lp.Data["f1"].Profiles {
+		switch p.DeviceID {
+		case "BG":
+			bgIdx = i
+		case "S2G":
+			s2gIdx = i
+		}
+	}
+	require.NotEqual(t, -1, bgIdx, "BG must be present")
+	require.NotEqual(t, -1, s2gIdx, "S2G must be present")
+	oldBG := lp.Data["f1"].Profiles[bgIdx]
+	oldS2G := lp.Data["f1"].Profiles[s2gIdx]
 
-	// Второй вызов — заменяет, а не добавляет четвёртый профиль
+	// Второй вызов — заменяет и BG, и S2G, а не добавляет новые.
 	err = lp.Glue(532, 30, 60, "p")
 	require.NoError(t, err)
-	assert.Equal(t, 3, len(lp.Data["f1"].Profiles), "должен быть 3 профиля, а не 4")
-	assert.Equal(t, 3, lp.Data["f1"].NDatasets)
+	assert.Equal(t, 4, len(lp.Data["f1"].Profiles), "должно быть 4 профиля, а не больше")
+	assert.Equal(t, 4, lp.Data["f1"].NDatasets)
 
-	glued := lp.Data["f1"].Profiles[2]
-	assert.Equal(t, "BG", glued.DeviceID)
-	// Данные в зоне склейки должны отличаться (другой k)
-	// Первый вызов: h1=15 → idx1=2, h2=45 → idx2=6 — data[4] в glue zone
-	// Второй вызов: h1=30 → idx1=4, h2=60 → idx2=8 — data[4] в glue zone, но k другой
-	assert.NotEqual(t, oldBG.Data[4], glued.Data[4], "BG данные в зоне склейки должны измениться при новом h1/h2")
+	newBGIdx, newS2GIdx := -1, -1
+	for i, p := range lp.Data["f1"].Profiles {
+		switch p.DeviceID {
+		case "BG":
+			newBGIdx = i
+		case "S2G":
+			newS2GIdx = i
+		}
+	}
+	require.NotEqual(t, -1, newBGIdx, "BG must still be present")
+	require.NotEqual(t, -1, newS2GIdx, "S2G must still be present")
+
+	newBG := lp.Data["f1"].Profiles[newBGIdx]
+	newS2G := lp.Data["f1"].Profiles[newS2GIdx]
+	assert.Equal(t, "BG", newBG.DeviceID)
+	assert.Equal(t, "S2G", newS2G.DeviceID)
+
+	// Данные в зоне склейки должны отличаться (другой k).
+	// Первый вызов: h1=15 → idx1=2, h2=45 → idx2=6 — data[4] в glue zone.
+	// Второй вызов: h1=30 → idx1=4, h2=60 → idx2=8 — data[4] в glue zone, но k другой.
+	assert.NotEqual(t, oldBG.Data[4], newBG.Data[4], "BG данные в зоне склейки должны измениться при новом h1/h2")
+	assert.NotEqual(t, oldS2G.Data[4], newS2G.Data[4], "S2G данные в зоне склейки должны измениться при новом h1/h2")
 }
 
 // --- SaveToZip with compression levels ---

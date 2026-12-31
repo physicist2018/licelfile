@@ -415,7 +415,8 @@ func (lf *LicelFile) SelectProfile(isPhoton bool, wavelength float64, polarizati
 	return LicelProfile{}, false
 }
 
-// Glue склеивает аналоговый и цифровой каналы для заданной длины волны.
+// Glue склеивает аналоговый и цифровой каналы для заданной длины волны и
+// возвращает пару профилей: [0] — склеенный сигнал BG, [1] — дисперсия S2G.
 //
 // Параметры:
 //   - wvl — длина волны
@@ -423,30 +424,36 @@ func (lf *LicelFile) SelectProfile(isPhoton bool, wavelength float64, polarizati
 //
 // Алгоритм:
 //  1. Находит аналоговый (Photon=false) и цифровой (Photon=true) профили.
-//  2. В диапазоне [h1; h2] вычисляет среднее отношение analog/photon — коэффициент k.
-//  3. Создаёт новый профиль с DeviceID="BG":
-//     - h < h1: данные аналогового канала
-//     - h1 ≤ h ≤ h2: 0.5*(analog + k*photon)
-//     - h > h2: k*photon
-func (lf *LicelFile) Glue(wvl float64, h1, h2 float64, polarization string) (LicelProfile, error) {
+//  2. В диапазоне [h1; h2] вычисляет среднее отношение analog/photon — k.
+//  3. Создаёт BG и S2G. В зоне склейки используется оптимальный оценщик
+//     (Cunningham, 1969) с весами, обратными дисперсиям:
+//     BG[i]  = (σ²_b·a_i + σ²_a·b_i) / (σ²_a + σ²_b)
+//     S2G[i] = (σ²_a·σ²_b) / (σ²_a + σ²_b)
+//     где a_i = analog.Data[i], b_i = k·photon.Data[i],
+//     σ²_a — глобальная дисперсия аналогового сигнала (последние S2A_WINDOW точек),
+//     σ²_b = k² · σ²_photon[i] (Poisson: число отсчётов в бине).
+//  4. Вне зоны склейки:
+//     - h < h1: BG[i] = analog.Data[i],    S2G[i] = σ²_a.
+//     - h > h2: BG[i] = k·photon.Data[i],  S2G[i] = k² · σ²_photon[i].
+func (lf *LicelFile) Glue(wvl float64, h1, h2 float64, polarization string) ([2]LicelProfile, error) {
 	analog, ok := lf.SelectProfile(false, wvl, polarization)
 	if !ok {
-		return LicelProfile{}, fmt.Errorf("glue: analog channel not found for wavelength %.0f", wvl)
+		return [2]LicelProfile{}, fmt.Errorf("glue: analog channel not found for wavelength %.0f", wvl)
 	}
 	photon, ok := lf.SelectProfile(true, wvl, polarization)
 	if !ok {
-		return LicelProfile{}, fmt.Errorf("glue: photon channel not found for wavelength %.0f", wvl)
+		return [2]LicelProfile{}, fmt.Errorf("glue: photon channel not found for wavelength %.0f", wvl)
 	}
 
 	if analog.BinWidth <= 0 {
-		return LicelProfile{}, fmt.Errorf("glue: analog channel has invalid bin width %.2f", analog.BinWidth)
+		return [2]LicelProfile{}, fmt.Errorf("glue: analog channel has invalid bin width %.2f", analog.BinWidth)
 	}
 	if photon.BinWidth <= 0 {
-		return LicelProfile{}, fmt.Errorf("glue: photon channel has invalid bin width %.2f", photon.BinWidth)
+		return [2]LicelProfile{}, fmt.Errorf("glue: photon channel has invalid bin width %.2f", photon.BinWidth)
 	}
 
 	if h1 >= h2 {
-		return LicelProfile{}, fmt.Errorf("glue: h1 (%.2f) must be less than h2 (%.2f)", h1, h2)
+		return [2]LicelProfile{}, fmt.Errorf("glue: h1 (%.2f) must be less than h2 (%.2f)", h1, h2)
 	}
 
 	idx1 := int(h1 / analog.BinWidth)
@@ -458,10 +465,10 @@ func (lf *LicelFile) Glue(wvl float64, h1, h2 float64, polarization string) (Lic
 	}
 
 	if idx1 < 0 || idx1 >= dataLen {
-		return LicelProfile{}, fmt.Errorf("glue: h1 (%.2f m) maps to index %d, out of range [0, %d)", h1, idx1, dataLen)
+		return [2]LicelProfile{}, fmt.Errorf("glue: h1 (%.2f m) maps to index %d, out of range [0, %d)", h1, idx1, dataLen)
 	}
 	if idx2 >= dataLen {
-		return LicelProfile{}, fmt.Errorf("glue: h2 (%.2f m) maps to index %d, exceeds data length %d", h2, idx2, dataLen)
+		return [2]LicelProfile{}, fmt.Errorf("glue: h2 (%.2f m) maps to index %d, exceeds data length %d", h2, idx2, dataLen)
 	}
 
 	// Вычисляем k как среднее отношение analog/photon на [idx1:idx2]
@@ -475,12 +482,17 @@ func (lf *LicelFile) Glue(wvl float64, h1, h2 float64, polarization string) (Lic
 		n++
 	}
 	if n == 0 {
-		return LicelProfile{}, fmt.Errorf("glue: all photon data values are zero in range [%.2f, %.2f], cannot compute coefficient", h1, h2)
+		return [2]LicelProfile{}, fmt.Errorf("glue: all photon data values are zero in range [%.2f, %.2f], cannot compute coefficient", h1, h2)
 	}
 	k := sumK / float64(n)
 
-	// Создаём результирующий профиль
-	result := LicelProfile{
+	// Оценки дисперсий для формул в зоне склейки.
+	// σ²_a — глобальная (по последним S2A_WINDOW точкам аналога), как в S2A.
+	// σ²_photon[i] — per-bin, как в S2C: N_i = max(0, photon.Data[i]/scale(photon)).
+	sigma2Analog := analogVarianceGlobal(analog.Data)
+	sigma2Photon := photonVariancePerBin(photon.Data, photon.scaleFactor())
+
+	common := LicelProfile{
 		Active:       true,
 		Photon:       false,
 		LaserType:    analog.LaserType,
@@ -495,23 +507,87 @@ func (lf *LicelFile) Glue(wvl float64, h1, h2 float64, polarization string) (Lic
 		AdcBits:      analog.AdcBits,
 		NShots:       analog.NShots,
 		DiscrLevel:   analog.DiscrLevel,
-		DeviceID:     "BG",
 		NCrate:       analog.NCrate,
-		Data:         make([]float64, dataLen),
 	}
+	bg := common
+	bg.DeviceID = "BG"
+	bg.Data = make([]float64, dataLen)
+	s2g := common
+	s2g.DeviceID = "S2G"
+	s2g.Data = make([]float64, dataLen)
 
 	for i := 0; i < dataLen; i++ {
+		varAB := analog.Data[i]
+		varB := k * photon.Data[i]
+		varP := sigma2Photon[i]
+		varA := sigma2Analog
+		var2B := k * k * varP // дисперсия b = k·photon
 		switch {
 		case i < idx1:
-			result.Data[i] = analog.Data[i]
+			bg.Data[i] = varAB
+			s2g.Data[i] = varA
 		case i <= idx2:
-			result.Data[i] = 0.5 * (analog.Data[i] + k*photon.Data[i])
+			denom := varA + var2B
+			if denom <= 0 {
+				bg.Data[i] = 0
+				s2g.Data[i] = 0
+				break
+			}
+			bg.Data[i] = (var2B*varAB + varA*varB) / denom
+			s2g.Data[i] = (varA * var2B) / denom
 		default:
-			result.Data[i] = k * photon.Data[i]
+			bg.Data[i] = varB
+			s2g.Data[i] = var2B
 		}
 	}
 
-	return result, nil
+	return [2]LicelProfile{bg, s2g}, nil
+}
+
+// analogVarianceGlobal возвращает σ² аналогового сигнала, оценённую по
+// последним min(S2A_WINDOW, n) точкам: σ² = Σ(x−mean)²/m · (1 + 1/m).
+// Идентично логике S2A, но без материализации профиля.
+func analogVarianceGlobal(data []float64) float64 {
+	n := len(data)
+	m := S2A_WINDOW
+	if m > n {
+		m = n
+	}
+	if m == 0 {
+		return 0
+	}
+	tail := data[n-m : n]
+	var mean float64
+	for _, v := range tail {
+		mean += v
+	}
+	mean /= float64(m)
+	var varSum float64
+	for _, v := range tail {
+		d := v - mean
+		varSum += d * d
+	}
+	sigma2 := varSum / float64(m)
+	return sigma2 * (1 + 1.0/float64(m))
+}
+
+// photonVariancePerBin возвращает массив дисперсий фотонного канала по бинам.
+// Для каждого бина σ² = N_i · scaleFactor², где N_i = max(0, data[i]/scaleFactor).
+// Совпадает с логикой S2C, но без материализации профиля.
+func photonVariancePerBin(data []float64, scale float64) []float64 {
+	out := make([]float64, len(data))
+	if scale == 0 {
+		return out
+	}
+	scale2 := scale * scale
+	for i, v := range data {
+		n := v / scale
+		if n < 0 {
+			n = 0
+		}
+		out[i] = n * scale2
+	}
+	return out
 }
 
 // SetMaxDist обрезает все профили до дальности alt (метры).

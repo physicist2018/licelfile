@@ -229,26 +229,45 @@ func (lp *LicelPack) SelectProfiles(isPhoton bool, wavelength float64, polarizat
 }
 
 // Glue склеивает аналоговый и цифровой каналы для каждого файла в паке.
-// Для каждого файла вызывается LicelFile.Glue, и если ошибок нет,
-// полученный склеенный профиль добавляется в Profiles этого файла.
+// Для каждого файла вызывается LicelFile.Glue (которая возвращает пару BG + S2G),
+// и если ошибок нет, полученная пара добавляется в Profiles этого файла.
+// Существующие BG / S2G для той же (wvl, polarization) заменяются; если BG был,
+// а парного S2G не было — S2G добавляется сразу после BG.
 func (lp *LicelPack) Glue(wvl float64, h1, h2 float64, polarization string) error {
 	for fname, lf := range lp.Data {
-		glued, err := lf.Glue(wvl, h1, h2, polarization)
+		pair, err := lf.Glue(wvl, h1, h2, polarization)
 		if err != nil {
 			return fmt.Errorf("%s: %w", fname, err)
 		}
+		bg, s2g := pair[0], pair[1]
 
-		// Ищем существующий склеенный профиль для той же длины волны и поляризации
-		replaced := false
+		bgIdx := -1
+		s2gIdx := -1
 		for i, p := range lf.Profiles {
-			if p.IsGlued() && p.Wavelength == wvl && p.Polarization == polarization {
-				lf.Profiles[i] = glued
-				replaced = true
-				break
+			if p.Wavelength != wvl || p.Polarization != polarization {
+				continue
+			}
+			switch {
+			case p.IsGlued():
+				if bgIdx == -1 {
+					bgIdx = i
+				}
+			case p.IsS2G():
+				if s2gIdx == -1 {
+					s2gIdx = i
+				}
 			}
 		}
-		if !replaced {
-			lf.Profiles = append(lf.Profiles, glued)
+
+		switch {
+		case bgIdx >= 0 && s2gIdx >= 0:
+			lf.Profiles[bgIdx] = bg
+			lf.Profiles[s2gIdx] = s2g
+		case bgIdx >= 0:
+			lf.Profiles[bgIdx] = bg
+			lf.Profiles = append(lf.Profiles, s2g)
+		default:
+			lf.Profiles = append(lf.Profiles, bg, s2g)
 		}
 		lf.NDatasets = len(lf.Profiles)
 		lp.Data[fname] = lf

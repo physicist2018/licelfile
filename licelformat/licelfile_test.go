@@ -331,19 +331,22 @@ func TestLicelFile_Glue_Success(t *testing.T) {
 		},
 	}
 
-	got, err := lf.Glue(532, 150, 300, "p")
+	pair, err := lf.Glue(532, 150, 300, "p")
 	require.NoError(t, err)
+	bg, s2g := pair[0], pair[1]
 
-	assert.Equal(t, "BG", got.DeviceID)
-	assert.False(t, got.Photon)
-	assert.Equal(t, 532.0, got.Wavelength)
-	assert.Equal(t, "p", got.Polarization)
-	assert.Equal(t, n, len(got.Data))
+	assert.Equal(t, "BG", bg.DeviceID)
+	assert.False(t, bg.Photon)
+	assert.Equal(t, 532.0, bg.Wavelength)
+	assert.Equal(t, "p", bg.Polarization)
+	assert.Equal(t, n, len(bg.Data))
 
-	// h < h1 (i < 20): analog
-	for i := 0; i < 20; i++ {
-		assert.Equal(t, analogData[i], got.Data[i], "at index %d (h < h1)", i)
-	}
+	assert.Equal(t, "S2G", s2g.DeviceID)
+	assert.False(t, s2g.Photon)
+	assert.Equal(t, bg.Wavelength, s2g.Wavelength)
+	assert.Equal(t, bg.Polarization, s2g.Polarization)
+	assert.Equal(t, bg.NCrate, s2g.NCrate)
+	assert.Equal(t, n, len(s2g.Data))
 
 	// k вычисляется на [idx1, idx2] = [20, 40]
 	var sumK float64
@@ -355,16 +358,77 @@ func TestLicelFile_Glue_Success(t *testing.T) {
 		}
 	}
 	k := sumK / float64(cnt)
-	for i := 20; i <= 40; i++ {
-		expected := 0.5 * (analogData[i] + k*photonData[i])
-		assert.InDelta(t, expected, got.Data[i], 1e-9, "at index %d (glue zone)", i)
+
+	// Оценки дисперсий, которые использует Glue.
+	sigma2Analog := testAnalogVariance(analogData)
+	photonScale := scaleForPhotonTest(2000.0, 0.005)
+
+	// h < h1 (i < 20): bg = analog, s2g = σ²_a (константа).
+	for i := 0; i < 20; i++ {
+		assert.Equal(t, analogData[i], bg.Data[i], "at index %d (h < h1)", i)
+		assert.InDelta(t, sigma2Analog, s2g.Data[i], 1e-9, "s2g at index %d (h < h1)", i)
 	}
 
-	// h > h2 (i > 40): k*photon
-	for i := 41; i < n; i++ {
-		expected := k * photonData[i]
-		assert.InDelta(t, expected, got.Data[i], 1e-9, "at index %d (h > h2)", i)
+	// h1 ≤ h ≤ h2: оптимальная склейка (Cunningham) и её дисперсия.
+	for i := 20; i <= 40; i++ {
+		a := analogData[i]
+		b := k * photonData[i]
+		varP := photonData[i] / photonScale
+		if varP < 0 {
+			varP = 0
+		}
+		varP2 := varP * photonScale * photonScale // σ²_photon в шкале Data (как в реализации)
+		varB := k * k * varP2
+		denom := sigma2Analog + varB
+		expectedBG := (varB*a + sigma2Analog*b) / denom
+		expectedS2G := (sigma2Analog * varB) / denom
+		assert.InDelta(t, expectedBG, bg.Data[i], 1e-9, "bg at index %d (glue zone)", i)
+		assert.InDelta(t, expectedS2G, s2g.Data[i], 1e-9, "s2g at index %d (glue zone)", i)
 	}
+
+	// h > h2 (i > 40): bg = k·photon, s2g = k²·σ²_photon[i] (в шкале Data).
+	for i := 41; i < n; i++ {
+		expectedBG := k * photonData[i]
+		varP := photonData[i] / photonScale
+		if varP < 0 {
+			varP = 0
+		}
+		expectedS2G := k * k * varP * photonScale * photonScale
+		assert.InDelta(t, expectedBG, bg.Data[i], 1e-9, "at index %d (h > h2)", i)
+		assert.InDelta(t, expectedS2G, s2g.Data[i], 1e-9, "s2g at index %d (h > h2)", i)
+	}
+}
+
+// testAnalogVariance повторяет логику analogVarianceGlobal, чтобы тест мог
+// предсказать ожидаемое значение σ²_a без зависимости от приватных деталей реализации.
+func testAnalogVariance(data []float64) float64 {
+	n := len(data)
+	m := 400
+	if m > n {
+		m = n
+	}
+	if m == 0 {
+		return 0
+	}
+	tail := data[n-m : n]
+	var mean float64
+	for _, v := range tail {
+		mean += v
+	}
+	mean /= float64(m)
+	var varSum float64
+	for _, v := range tail {
+		d := v - mean
+		varSum += d * d
+	}
+	sigma2 := varSum / float64(m)
+	return sigma2 * (1 + 1.0/float64(m))
+}
+
+// scaleForPhotonTest возвращает масштаб фотонного канала для теста:
+// 1 / (NShots * 0.05).
+func scaleForPhotonTest(nShots, _ float64) float64 {
+	return 1.0 / (nShots * 0.05)
 }
 
 func TestLicelFile_Glue_MissingAnalog(t *testing.T) {
@@ -433,9 +497,62 @@ func TestLicelFile_Glue_DataLengthMismatch(t *testing.T) {
 			{DeviceID: "BC", Photon: true, Wavelength: 532, Polarization: "p", BinWidth: 7.5, Data: []float64{10, 20, 30}},
 		},
 	}
-	got, err := lf.Glue(532, 0, 15, "p") // idx2=2, fits in 3
+	pair, err := lf.Glue(532, 0, 15, "p") // idx2=2, fits in 3
 	require.NoError(t, err)
-	assert.Equal(t, 3, len(got.Data))
+	assert.Equal(t, 3, len(pair[0].Data))
+	assert.Equal(t, 3, len(pair[1].Data))
+}
+
+func TestLicelFile_Glue_ReturnsS2G(t *testing.T) {
+	// Проверяет форму возвращаемой пары.
+	analogData := make([]float64, 100)
+	photonData := make([]float64, 100)
+	for i := range analogData {
+		analogData[i] = float64(1000 + i*10)
+		photonData[i] = float64(200 + i)
+	}
+	lf := LicelFile{
+		Profiles: LicelProfilesList{
+			{DeviceID: "BT", Photon: false, Wavelength: 532, Polarization: "p", BinWidth: 7.5, Data: analogData, NShots: 2001, DiscrLevel: 0.5},
+			{DeviceID: "BC", Photon: true, Wavelength: 532, Polarization: "p", BinWidth: 7.5, Data: photonData, NShots: 2000, DiscrLevel: 0.005},
+		},
+	}
+	pair, err := lf.Glue(532, 150, 300, "p")
+	require.NoError(t, err)
+	require.Len(t, pair, 2)
+	assert.Equal(t, "BG", pair[0].DeviceID)
+	assert.Equal(t, "S2G", pair[1].DeviceID)
+	assert.False(t, pair[1].Photon)
+	assert.Equal(t, pair[0].Wavelength, pair[1].Wavelength)
+	assert.Equal(t, pair[0].Polarization, pair[1].Polarization)
+	assert.Equal(t, pair[0].NCrate, pair[1].NCrate)
+	assert.Equal(t, pair[0].BinWidth, pair[1].BinWidth)
+	assert.Equal(t, len(pair[0].Data), len(pair[1].Data))
+}
+
+func TestLicelFile_Glue_S2G_ZeroVarianceGuards(t *testing.T) {
+	// В зоне склейки оба канала нулевые → σ²_a = 0, σ²_photon = 0 → защита от 0/0.
+	// Чтобы k корректно посчитался, в одном бине зоны [idx1, idx2] должен быть
+	// ненулевой фотон, иначе Glue вернёт ошибку "all photon data values are zero".
+	data := make([]float64, 100)
+	for i := range data {
+		data[i] = 0
+	}
+	// Чтобы k посчитался: в бине idx1 = 0 положим analog=10, photon=10 → k=1.
+	data[0] = 10
+	lf := LicelFile{
+		Profiles: LicelProfilesList{
+			{DeviceID: "BT", Photon: false, Wavelength: 532, Polarization: "p", BinWidth: 7.5, Data: data, NShots: 2001, DiscrLevel: 0.5},
+			{DeviceID: "BC", Photon: true, Wavelength: 532, Polarization: "p", BinWidth: 7.5, Data: data, NShots: 2000, DiscrLevel: 0.005},
+		},
+	}
+	pair, err := lf.Glue(532, 0, 300, "p")
+	require.NoError(t, err)
+	// σ²_a = 0 (все нули в хвосте тоже нули), σ²_photon[i] = 0 → denom=0 → защита.
+	for i := 1; i <= 40; i++ {
+		assert.Equal(t, 0.0, pair[0].Data[i], "bg[%d]", i)
+		assert.Equal(t, 0.0, pair[1].Data[i], "s2g[%d]", i)
+	}
 }
 
 // --- LoadLicelFileFromReader ---
