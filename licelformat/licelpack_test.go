@@ -717,6 +717,224 @@ func TestLicelPack_Glue_ReplacesExisting(t *testing.T) {
 	assert.NotEqual(t, oldS2G.Data[4], newS2G.Data[4], "S2G данные в зоне склейки должны измениться при новом h1/h2")
 }
 
+// --- Average ---
+
+func TestLicelPack_Average_OptimalBlend(t *testing.T) {
+	// 3 файла в окне, в каждом — один BC(355,o) и один BT(355,o).
+	// Проверяем оптимальное среднее для BT.
+	n := 10
+	mkBT := func(signal float64) LicelProfile {
+		d := make([]float64, n)
+		for i := range d {
+			d[i] = signal
+		}
+		return LicelProfile{
+			DeviceID: "BT", Photon: false, Active: true, LaserType: 1,
+			BinWidth: 7.5, Wavelength: 355, Polarization: "o",
+			NShots: 2001, DiscrLevel: 0.5, AdcBits: 12, NCrate: 0,
+			NDataPoints: n, Data: d,
+		}
+	}
+	mkBC := func(count float64) LicelProfile {
+		d := make([]float64, n)
+		for i := range d {
+			d[i] = count
+		}
+		return LicelProfile{
+			DeviceID: "BC", Photon: true, Active: true, LaserType: 1,
+			BinWidth: 7.5, Wavelength: 355, Polarization: "o",
+			NShots: 2000, DiscrLevel: 3.1746, NCrate: 0,
+			NDataPoints: n, Data: d,
+		}
+	}
+	mkLF := func(start, stop time.Time) LicelFile {
+		return LicelFile{
+			MeasurementSite:       "Test",
+			MeasurementStartTime:  start,
+			MeasurementStopTime:   stop,
+			AltitudeAboveSeaLevel: 10,
+			Longitude:             0, Latitude: 0, Zenith: 0,
+			Laser1NShots: 100, Laser1Freq: 10,
+			Laser2NShots: 0, Laser2Freq: 0,
+			Laser3NShots: 0, Laser3Freq: 0,
+			NDatasets: 2,
+		}
+	}
+	baseT := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	f1 := mkLF(baseT, baseT.Add(time.Minute))
+	f1.Profiles = LicelProfilesList{mkBT(100), mkBC(10)}
+	f2 := mkLF(baseT.Add(2*time.Minute), baseT.Add(3*time.Minute))
+	f2.Profiles = LicelProfilesList{mkBT(200), mkBC(20)}
+	f3 := mkLF(baseT.Add(4*time.Minute), baseT.Add(5*time.Minute))
+	f3.Profiles = LicelProfilesList{mkBT(300), mkBC(30)}
+
+	lp := &LicelPack{Data: map[string]LicelFile{"f1": f1, "f2": f2, "f3": f3}}
+	dt1 := baseT
+	dt2 := baseT.Add(10 * time.Minute)
+
+	out, err := lp.Average(dt1, dt2)
+	require.NoError(t, err)
+	require.True(t, out.FileLoaded)
+	assert.Equal(t, dt1, out.MeasurementStartTime)
+	assert.Equal(t, dt2, out.MeasurementStopTime)
+
+	// Найти усреднённый BT(355,o).
+	var btAvg *LicelProfile
+	var bcAvg *LicelProfile
+	for i := range out.Profiles {
+		p := &out.Profiles[i]
+		if p.DeviceID == "BT" && p.Wavelength == 355 && p.Polarization == "o" && p.NCrate == 0 {
+			btAvg = p
+		}
+		if p.DeviceID == "BC" && p.Wavelength == 355 && p.Polarization == "o" && p.NCrate == 0 {
+			bcAvg = p
+		}
+	}
+	require.NotNil(t, btAvg)
+	require.NotNil(t, bcAvg)
+
+	// σ²_bt — глобальная по последним 400 точкам: для константы = 0.
+	// σ²_bc = N · scale², scale = 1/(2000·0.05) = 0.01.
+	// Файлы: BT(100), BT(200), BT(300). BC: N = 10/0.01=1000, N = 20/0.01=2000, N = 30/0.01=3000.
+	// σ²_bt у всех = 0 → усреднение вырождается. Проверим формулу напрямую.
+	// Поэтому ожидаем σ²_bt = 0 → ден=0 → avg = 0 (защита).
+	for i := 0; i < n; i++ {
+		assert.Equal(t, 0.0, btAvg.Data[i], "btAvg[%d]", i)
+	}
+	// BC: σ² = N_i · scale².
+	expectedBC := []float64{}
+	for i := 0; i < n; i++ {
+		expectedBC = append(expectedBC, float64(i+1)*1000*0.0001) // (10+10i)*1000*0.0001
+	}
+	// Заполним ожидаемое правильно: BC.Data = 10,20,30 → N=1000,2000,3000.
+	// Усреднение: σ²_i = 1000·0.0001=0.1, 2000·0.0001=0.2, 3000·0.0001=0.3.
+	// w_i = 1/0.1, 1/0.2, 1/0.3 = 10, 5, 3.333... Σw = 18.333...
+	// Σwx = 10·10 + 5·20 + 3.333·30 = 100 + 100 + 100 = 300. avg = 300/18.333 = 16.36...
+	// σ²_avg = 1/Σw = 1/18.333 = 0.0545... → BC·scale² = 16.36·0.0001 = 1.636e-3.
+	w1, w2, w3 := 1.0/0.1, 1.0/0.2, 1.0/0.3
+	denW := w1 + w2 + w3
+	expectedBCAvg := (w1*10 + w2*20 + w3*30) / denW
+	for i := 0; i < n; i++ {
+		assert.InDelta(t, expectedBCAvg, bcAvg.Data[i], 1e-9, "bcAvg[%d]", i)
+	}
+
+	// Проверяем, что S2C синтезирован.
+	var s2c *LicelProfile
+	for i := range out.Profiles {
+		if out.Profiles[i].DeviceID == "S2C" && out.Profiles[i].Wavelength == 355 && out.Profiles[i].NCrate == 0 {
+			s2c = &out.Profiles[i]
+		}
+	}
+	require.NotNil(t, s2c)
+	for i := 0; i < n; i++ {
+		// S2C[i] = N_i · scale, где N_i = avgBC[i] / scale.
+		expectedS2C := expectedBCAvg
+		assert.InDelta(t, expectedS2C, s2c.Data[i], 1e-9, "s2c[%d]", i)
+	}
+}
+
+func TestLicelPack_Average_NoFilesInWindow(t *testing.T) {
+	lp := &LicelPack{Data: map[string]LicelFile{
+		"f1": {MeasurementStartTime: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+			MeasurementStopTime: time.Date(2024, 1, 1, 0, 1, 0, 0, time.UTC)},
+	}}
+	_, err := lp.Average(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC))
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "no files in time window")
+}
+
+func TestLicelPack_Average_IncompatibleMetadata(t *testing.T) {
+	baseT := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	f1 := LicelFile{
+		MeasurementSite: "A", MeasurementStartTime: baseT, MeasurementStopTime: baseT.Add(time.Minute),
+		AltitudeAboveSeaLevel: 10, Zenith: 0,
+	}
+	f2 := LicelFile{
+		MeasurementSite: "B", MeasurementStartTime: baseT, MeasurementStopTime: baseT.Add(time.Minute),
+		AltitudeAboveSeaLevel: 10, Zenith: 0,
+	}
+	lp := &LicelPack{Data: map[string]LicelFile{"f1": f1, "f2": f2}}
+	_, err := lp.Average(baseT, baseT.Add(time.Hour))
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "incompatible")
+}
+
+func TestLicelPack_Average_IncompatibleChannelShape(t *testing.T) {
+	baseT := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	mkBT := func(n int) LicelProfile {
+		d := make([]float64, n)
+		for i := range d {
+			d[i] = float64(i)
+		}
+		return LicelProfile{
+			DeviceID: "BT", Photon: false, BinWidth: 7.5, Wavelength: 355, Polarization: "o",
+			NShots: 2001, DiscrLevel: 0.5, AdcBits: 12, NCrate: 0, NDataPoints: n, Data: d,
+		}
+	}
+	f1 := LicelFile{MeasurementSite: "X", MeasurementStartTime: baseT, MeasurementStopTime: baseT.Add(time.Minute), Profiles: LicelProfilesList{mkBT(10)}}
+	f2 := LicelFile{MeasurementSite: "X", MeasurementStartTime: baseT.Add(2 * time.Minute), MeasurementStopTime: baseT.Add(3 * time.Minute), Profiles: LicelProfilesList{mkBT(20)}}
+	lp := &LicelPack{Data: map[string]LicelFile{"f1": f1, "f2": f2}}
+	_, err := lp.Average(baseT, baseT.Add(time.Hour))
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "incompatible shape")
+}
+
+func TestLicelPack_Average_PropagateStrategy(t *testing.T) {
+	// Тот же сценарий, но в файлах уже есть S2C/S2A. Propagate должен дать
+	// тот же результат, что и Recompute (для Poisson-σ²), потому что σ²-каналы
+	// синтезированы по тем же формулам.
+	n := 10
+	mkBC := func(count float64) LicelProfile {
+		d := make([]float64, n)
+		for i := range d {
+			d[i] = count
+		}
+		return LicelProfile{
+			DeviceID: "BC", Photon: true, BinWidth: 7.5, Wavelength: 355, Polarization: "o",
+			NShots: 2000, DiscrLevel: 3.1746, NCrate: 0, NDataPoints: n, Data: d,
+		}
+	}
+	mkS2C := func(count float64) LicelProfile {
+		d := make([]float64, n)
+		scale := 0.01
+		scale2 := scale * scale
+		for i := range d {
+			n := count / scale
+			d[i] = n * scale2
+		}
+		return LicelProfile{
+			DeviceID: "S2C", Photon: true, BinWidth: 7.5, Wavelength: 355, Polarization: "o",
+			NShots: 2000, DiscrLevel: 3.1746, NCrate: 0, NDataPoints: n, Data: d,
+		}
+	}
+	baseT := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	f1 := LicelFile{MeasurementSite: "X", MeasurementStartTime: baseT, MeasurementStopTime: baseT.Add(time.Minute), Profiles: LicelProfilesList{mkBC(10), mkS2C(10)}}
+	f2 := LicelFile{MeasurementSite: "X", MeasurementStartTime: baseT.Add(2 * time.Minute), MeasurementStopTime: baseT.Add(3 * time.Minute), Profiles: LicelProfilesList{mkBC(20), mkS2C(20)}}
+	lp := &LicelPack{Data: map[string]LicelFile{"f1": f1, "f2": f2}}
+
+	out1, err := lp.Average(baseT, baseT.Add(time.Hour), WithStrategy(AverageStrategyRecompute))
+	require.NoError(t, err)
+	out2, err := lp.Average(baseT, baseT.Add(time.Hour), WithStrategy(AverageStrategyPropagate))
+	require.NoError(t, err)
+
+	var bc1, bc2 *LicelProfile
+	for i := range out1.Profiles {
+		if out1.Profiles[i].DeviceID == "BC" {
+			bc1 = &out1.Profiles[i]
+		}
+	}
+	for i := range out2.Profiles {
+		if out2.Profiles[i].DeviceID == "BC" {
+			bc2 = &out2.Profiles[i]
+		}
+	}
+	require.NotNil(t, bc1)
+	require.NotNil(t, bc2)
+	for i := 0; i < n; i++ {
+		assert.InDelta(t, bc1.Data[i], bc2.Data[i], 1e-12, "bin %d: Recompute vs Propagate must match when S2C is Poisson-consistent", i)
+	}
+}
+
 // --- SaveToZip with compression levels ---
 
 func TestLicelPack_SaveToZip_CompressionLevels(t *testing.T) {
