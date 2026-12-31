@@ -2,6 +2,46 @@
 
 ## Changelog
 
+## [v2.9.0] — 2026-12-31
+
+### Changed
+
+- **`LicelFile.Glue`** теперь возвращает `[2]LicelProfile` вместо `LicelProfile`:
+  `glued[0]` — склеенный сигнал `BG`, `glued[1]` — дисперсия `S2G`.
+  Сигнатура: `func (lf *LicelFile) Glue(wvl, h1, h2 float64, polarization string) ([2]LicelProfile, error)`.
+  **Это ломающее изменение API**: замените `bg, err := lf.Glue(...)` на
+  `glued, err := lf.Glue(...); bg, s2g := glued[0], glued[1]`.
+- **Формула склейки в зоне `[idx1, idx2]`** изменена с равновесной
+  `0.5·(analog + k·photon)` на оптимальную (Cunningham, 1969) с весами,
+  обратными дисперсиям:
+  ```
+  BG[i]  = (σ²_b·a_i + σ²_a·b_i) / (σ²_a + σ²_b)
+  S2G[i] = (σ²_a·σ²_b) / (σ²_a + σ²_b)
+  ```
+  где `a_i = analog.Data[i]`, `b_i = k·photon.Data[i]`,
+  `σ²_a` — глобальная дисперсия аналогового сигнала (последние `S2A_WINDOW` точек),
+  `σ²_b = k² · σ²_photon[i]` (Poisson: `σ²_photon[i] = max(0, photon.Data[i]/scaleFactor(photon)) · scaleFactor²`).
+  Вне зоны склейки: `h < h1` — `BG[i] = analog.Data[i]`, `S2G[i] = σ²_a`;
+  `h > h2` — `BG[i] = k·photon.Data[i]`, `S2G[i] = k²·σ²_photon[i]`.
+
+### Added
+
+- **Автосинтез канала дисперсии `S2G`** при склейке. Значения `S2G[i]` —
+  дисперсия (σ²) соответствующего бина склеенного сигнала.
+- **`LicelProfile.IsS2G() bool`** — предикат для канала дисперсии склейки
+  (по аналогии с `IsS2C`/`IsS2A`).
+- **`LicelPack.Glue`**: синтезированный `S2G` добавляется/заменяется
+  парно с `BG` для каждого `(wavelength, polarization)`. Число профилей
+  в каждом файле увеличивается на 2 (BG + S2G).
+
+### Tests
+
+- Переписаны `TestLicelFile_Glue_Success`, `TestLicelPack_Glue_Success`,
+  `TestLicelPack_Glue_MultipleFiles`, `TestLicelPack_Glue_ReplacesExisting`
+  под оптимальную склейку и возвращаемую пару BG+S2G.
+- Добавлены `TestLicelFile_Glue_ReturnsS2G` и
+  `TestLicelFile_Glue_S2G_ZeroVarianceGuards` (защита от `0/0`).
+
 ## [v2.8.0] — 2026-12-31
 
 ### Added
