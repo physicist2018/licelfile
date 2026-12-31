@@ -2,7 +2,7 @@
 
 ## Changelog
 
-## [Unreleased]
+## [v2.7.0] — 2026-12-31
 
 ### Changed
 
@@ -14,6 +14,13 @@
 - **`go.mod`**: Go version bumped to 1.27.5 (required by netcdf3-go).
 - **License**: project relicensed to **GPL-3.0-or-later** (SPDX:
   `GPL-3.0-or-later`) to match the new dependency.
+
+### Fixed
+
+- **`NewLicelPackFromZip`**: silently skip dotfile entries (`.DS_Store`,
+  `._*` AppleDouble metadata) that some tools bundle into zip archives
+  next to legitimate Licel files. Without this, loading the whole pack
+  could fail on the first such entry.
 
 ## [v2.6.0] — 2026-06-11
 
